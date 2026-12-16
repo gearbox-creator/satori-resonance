@@ -1,0 +1,176 @@
+import {
+  DEFAULT_SESSION_CONFIG,
+  type BreathPacerMode,
+  type BrainwaveStateId,
+  type EntrainmentMode,
+  type SacredGeometryForm,
+  type SecondaryAtmosphereLayer,
+  type SessionConfig,
+  type SpatialOrbitSpeed,
+  type VisualFlowSpeed,
+  type VisualPaletteId,
+  type VisualShaderMode,
+  type VoicingMode,
+} from '../data/presets';
+
+interface CompactRecipeV1 {
+  v: 1;
+  n: string;
+  d: number;
+  c: number;
+  vo: VoicingMode;
+  st: BrainwaveStateId;
+  dr: boolean;
+  em: EntrainmentMode;
+  ec: [number, number, number, number, number, number];
+  dm: boolean;
+  dd: number;
+  tk: string;
+  sl: Array<[string, number, boolean]>;
+  so: boolean;
+  ss: SpatialOrbitSpeed;
+  bp: BreathPacerMode;
+  bc: boolean;
+  vol: [number, number, number, number];
+  vm: VisualShaderMode;
+  sg?: SacredGeometryForm;
+  vs: number;
+  vf: VisualFlowSpeed;
+  vp: VisualPaletteId;
+  va: boolean;
+  hu: number;
+  pd: number;
+}
+
+function toBase64Url(str: string): string {
+  const bytes = new TextEncoder().encode(str);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) {
+    bin += String.fromCharCode(bytes[i]);
+  }
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function fromBase64Url(b64url: string): string {
+  const b64 = b64url.replace(/-/g, '+').replace(/_/g, '/');
+  const pad = b64.length % 4 === 0 ? '' : '='.repeat(4 - (b64.length % 4));
+  const bin = atob(b64 + pad);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new TextDecoder().decode(bytes);
+}
+
+/**
+ * Serialize the active session recipe into a compact `#preset=<base64url>` hash string.
+ * Note: local-only trackId `'local'` gracefully maps to `'scene-ocean'` so shared links play immediately for recipients.
+ */
+export function encodePresetHash(config: SessionConfig): string {
+  const payload: CompactRecipeV1 = {
+    v: 1,
+    n: config.name.slice(0, 60),
+    d: Math.round(config.durationSec),
+    c: Number(config.carrierHz.toFixed(2)),
+    vo: config.voicing,
+    st: config.brainwaveState,
+    dr: config.dynamicDrift,
+    em: config.entrainmentMode,
+    ec: [
+      config.entrainmentCurve.startHz,
+      config.entrainmentCurve.targetHz,
+      config.entrainmentCurve.returnHz,
+      config.entrainmentCurve.rampInPct,
+      config.entrainmentCurve.holdPct,
+      config.entrainmentCurve.rampOutPct,
+    ],
+    dm: config.directTrackModulation,
+    dd: Number(config.directTrackModDepth.toFixed(2)),
+    tk: config.trackId === 'local' ? 'scene-ocean' : config.trackId,
+    sl: config.secondaryLayers.slice(0, 2).map((l) => [l.sceneId, Number(l.volume.toFixed(2)), l.enabled]),
+    so: config.spatialOrbitEnabled,
+    ss: config.spatialOrbitSpeed,
+    bp: config.breathPacer,
+    bc: config.breathPhaseChime,
+    vol: [
+      Number(config.carrierVolume.toFixed(2)),
+      Number(config.entrainmentVolume.toFixed(2)),
+      Number(config.ambientVolume.toFixed(2)),
+      Number(config.masterVolume.toFixed(2)),
+    ],
+    vm: config.visualMode,
+    sg: config.sacredGeometryForm,
+    vs: config.visualSymmetry,
+    vf: config.visualFlowSpeed,
+    vp: config.visualPalette,
+    va: config.visualAutoMorph,
+    hu: Math.round(config.baseHue),
+    pd: Number(config.visualPulseDepth.toFixed(2)),
+  };
+
+  return `#preset=${toBase64Url(JSON.stringify(payload))}`;
+}
+
+/** Decode a `#preset=<base64url>` URL hash back into a validated SessionConfig. */
+export function decodePresetHash(hash: string): SessionConfig | null {
+  const match = hash.match(/preset=([A-Za-z0-9_-]+)/);
+  if (!match) return null;
+
+  try {
+    const raw = JSON.parse(fromBase64Url(match[1])) as Partial<CompactRecipeV1>;
+    if (!raw || raw.v !== 1 || typeof raw.c !== 'number' || !Array.isArray(raw.ec) || raw.ec.length < 6) {
+      return null;
+    }
+
+    const secondaryLayers: SecondaryAtmosphereLayer[] = Array.isArray(raw.sl)
+      ? raw.sl.slice(0, 2).map((entry, idx) => ({
+          id: `shared-layer-${idx}-${Date.now()}`,
+          sceneId: typeof entry[0] === 'string' ? entry[0] : 'scene-rain',
+          volume: typeof entry[1] === 'number' ? Math.max(0, Math.min(1, entry[1])) : 0.35,
+          enabled: Boolean(entry[2]),
+        }))
+      : [];
+
+    const vol = Array.isArray(raw.vol) && raw.vol.length >= 4 ? raw.vol : [0.36, 0.3, 0.62, 0.82];
+
+    return {
+      ...DEFAULT_SESSION_CONFIG,
+      id: `shared-${Date.now()}`,
+      name: typeof raw.n === 'string' && raw.n.trim() ? raw.n.trim().slice(0, 60) : DEFAULT_SESSION_CONFIG.name,
+      durationSec: typeof raw.d === 'number' ? Math.max(60, Math.min(7200, Math.round(raw.d))) : DEFAULT_SESSION_CONFIG.durationSec,
+      carrierHz: Math.max(0.5, Math.min(20000, raw.c)),
+      voicing: raw.vo ?? DEFAULT_SESSION_CONFIG.voicing,
+      brainwaveState: raw.st ?? DEFAULT_SESSION_CONFIG.brainwaveState,
+      dynamicDrift: typeof raw.dr === 'boolean' ? raw.dr : true,
+      entrainmentMode: raw.em ?? DEFAULT_SESSION_CONFIG.entrainmentMode,
+      entrainmentCurve: {
+        startHz: raw.ec[0],
+        targetHz: raw.ec[1],
+        returnHz: raw.ec[2],
+        rampInPct: raw.ec[3],
+        holdPct: raw.ec[4],
+        rampOutPct: raw.ec[5],
+      },
+      directTrackModulation: typeof raw.dm === 'boolean' ? raw.dm : true,
+      directTrackModDepth: typeof raw.dd === 'number' ? Math.max(0, Math.min(1, raw.dd)) : 0.25,
+      trackId: typeof raw.tk === 'string' && raw.tk ? raw.tk : 'scene-ocean',
+      secondaryLayers,
+      spatialOrbitEnabled: Boolean(raw.so),
+      spatialOrbitSpeed: raw.ss ?? 'gentle',
+      breathPacer: raw.bp ?? 'off',
+      breathPhaseChime: Boolean(raw.bc),
+      carrierVolume: Math.max(0, Math.min(1, vol[0])),
+      entrainmentVolume: Math.max(0, Math.min(1, vol[1])),
+      ambientVolume: Math.max(0, Math.min(1, vol[2])),
+      masterVolume: Math.max(0, Math.min(1, vol[3])),
+      visualMode: raw.vm ?? DEFAULT_SESSION_CONFIG.visualMode,
+      sacredGeometryForm: raw.sg ?? DEFAULT_SESSION_CONFIG.sacredGeometryForm,
+      visualSymmetry: typeof raw.vs === 'number' ? Math.max(4, Math.min(12, Math.round(raw.vs))) : 6,
+      visualFlowSpeed: raw.vf ?? 'medium',
+      visualPalette: raw.vp ?? 'sync',
+      visualAutoMorph: Boolean(raw.va),
+      baseHue: typeof raw.hu === 'number' ? ((Math.round(raw.hu) % 360) + 360) % 360 : 184,
+      visualPulseDepth: typeof raw.pd === 'number' ? Math.max(0, Math.min(1, raw.pd)) : 0.22,
+    };
+  } catch {
+    return null;
+  }
+}

@@ -1,0 +1,709 @@
+export type VoicingMode = 'pure' | 'harmonic' | 'sub-octave';
+export type EntrainmentMode = 'binaural' | 'isochronic' | 'monaural' | 'off';
+export type VisualShaderMode =
+  | 'fractal'
+  | 'nebula'
+  | 'sacred'
+  | 'cymatic'
+  | 'aurora'
+  | 'volumetric'
+  | 'ganzfeld'
+  | 'dark';
+export type VisualFlowSpeed = 'slow' | 'medium' | 'deep';
+export type SacredGeometryForm = 'flower' | 'merkaba' | 'tree' | 'cycle';
+export type VisualPaletteId =
+  | 'sync'
+  | 'prism'
+  | 'emerald-gold'
+  | 'cosmic-violet'
+  | 'solar-amber';
+export type SpatialOrbitSpeed = 'gentle' | 'hypnotic' | 'deep';
+export type BreathPacerMode = 'off' | 'coherence' | 'box' | 'sleep-478';
+export type BrainwaveStateId = 'delta' | 'theta' | 'alpha' | 'beta' | 'gamma';
+export type ProceduralSceneKind =
+  | 'ocean'
+  | 'rain'
+  | 'bowls'
+  | 'space'
+  | 'creek'
+  | 'hearth'
+  | 'pink'
+  | 'brown'
+  | 'none';
+
+export type IntentionCategoryFilter =
+  | 'all'
+  | 'favorites'
+  | 'delta'
+  | 'theta'
+  | 'alpha'
+  | 'beta'
+  | 'gamma';
+
+export interface SecondaryAtmosphereLayer {
+  id: string;
+  sceneId: string; // e.g. 'scene-rain', 'scene-bowls'
+  volume: number;  // 0..1
+  enabled: boolean;
+}
+
+export interface FrequencyPreset {
+  id: string;
+  hz: number;
+  label: string;
+  category: 'solfeggio' | 'cosmic';
+  tagline: string;
+  hue: number;
+  pairedModHz?: number;
+}
+
+export interface EntrainmentCurve {
+  startHz: number;
+  targetHz: number;
+  returnHz: number;
+  rampInPct: number;
+  holdPct: number;
+  rampOutPct: number;
+}
+
+export interface BrainwaveBandProfile {
+  id: BrainwaveStateId;
+  label: string;
+  range: string;
+  minHz: number;
+  maxHz: number;
+  defaultTarget: number;
+  startHz: number;
+  returnHz: number;
+  driftAmplitudeHz: number;
+  hue: number;
+  accentHex: string;
+  fadeToBlackOnSleep: boolean;
+  description: string;
+}
+
+export interface SessionConfig {
+  id: string;
+  name: string;
+  durationSec: number;
+  carrierHz: number;
+  voicing: VoicingMode;
+  brainwaveState: BrainwaveStateId;
+  dynamicDrift: boolean;
+  entrainmentMode: EntrainmentMode;
+  entrainmentCurve: EntrainmentCurve;
+  directTrackModulation: boolean;
+  directTrackModDepth: number;
+  trackId: string;
+  secondaryLayers: SecondaryAtmosphereLayer[];
+  spatialOrbitEnabled: boolean;
+  spatialOrbitSpeed: SpatialOrbitSpeed;
+  breathPacer: BreathPacerMode;
+  breathPhaseChime: boolean;
+  carrierVolume: number;
+  entrainmentVolume: number;
+  ambientVolume: number;
+  masterVolume: number;
+  visualMode: VisualShaderMode;
+  sacredGeometryForm: SacredGeometryForm;
+  visualSymmetry: number;         // 4..12
+  visualFlowSpeed: VisualFlowSpeed;
+  visualPalette: VisualPaletteId;
+  visualAutoMorph: boolean;
+  baseHue: number;
+  visualPulseDepth: number;
+}
+
+export interface GuidedIntention {
+  id: string;
+  hzBadge: string;
+  title: string;
+  subtitle: string;
+  bandLabel: string;
+  categories: BrainwaveStateId[];
+  defaultSceneLabel: string;
+  accentColor: string;
+  config: Partial<SessionConfig>;
+}
+
+/** 32 × 7.83 Hz = 250.56 Hz — warm, lush audible 5th-octave harmonic of Schumann Earth resonance. */
+export const SCHUMANN_MOD_HZ = 7.83;
+export const SCHUMANN_AUDIBLE_CARRIER_HZ = 250.56;
+
+export const INTENTION_FILTERS: ReadonlyArray<{ id: IntentionCategoryFilter; label: string }> = [
+  { id: 'all', label: 'All (12)' },
+  { id: 'favorites', label: 'Favorites' },
+  { id: 'delta', label: 'Sleep / Delta' },
+  { id: 'theta', label: 'Meditation / Theta' },
+  { id: 'alpha', label: 'Calm / Alpha' },
+  { id: 'beta', label: 'Focus / Beta' },
+  { id: 'gamma', label: 'Clarity / Gamma' },
+];
+
+export const BREATH_PACER_MODES: ReadonlyArray<{
+  id: BreathPacerMode;
+  label: string;
+  shortLabel: string;
+  description: string;
+}> = [
+  { id: 'off', label: 'Off', shortLabel: 'Off', description: 'No guided breath pacer' },
+  { id: 'coherence', label: 'Coherence 5.5–5.5', shortLabel: '5.5–5.5', description: 'Heart coherence resonance (5.5s in, 5.5s out)' },
+  { id: 'box', label: 'Box 4–4–4–4', shortLabel: '4–4–4–4', description: 'Balanced calm focus (4s in, 4s hold, 4s out, 4s hold)' },
+  { id: 'sleep-478', label: 'Sleep 4–7–8', shortLabel: '4–7–8', description: 'Parasympathetic relaxation (4s in, 7s hold, 8s out)' },
+];
+
+export interface BreathPacerState {
+  active: boolean;
+  value01: number; // 0 (exhaled) -> 1 (inhaled), cosine-eased
+  phase: 'inhale' | 'hold-in' | 'exhale' | 'hold-out';
+  phaseLabel: string;
+  phaseIndex: number;
+}
+
+/** Smooth cosine-eased breath pacer evaluation driven by AudioContext / session elapsed time. */
+export function evaluateBreathPacer(mode: BreathPacerMode, timeSec: number): BreathPacerState {
+  if (mode === 'off') {
+    return { active: false, value01: 0.5, phase: 'inhale', phaseLabel: '', phaseIndex: 0 };
+  }
+
+  const t = Math.max(0, timeSec);
+  const ease = (u: number) => 0.5 - 0.5 * Math.cos(Math.PI * Math.max(0, Math.min(1, u)));
+
+  if (mode === 'coherence') {
+    const cycle = 11.0; // 5.5s inhale + 5.5s exhale
+    const cycleIdx = Math.floor(t / cycle);
+    const local = t % cycle;
+    if (local < 5.5) {
+      return {
+        active: true,
+        value01: ease(local / 5.5),
+        phase: 'inhale',
+        phaseLabel: 'Inhale',
+        phaseIndex: cycleIdx * 2,
+      };
+    }
+    return {
+      active: true,
+      value01: 1.0 - ease((local - 5.5) / 5.5),
+      phase: 'exhale',
+      phaseLabel: 'Exhale',
+      phaseIndex: cycleIdx * 2 + 1,
+    };
+  }
+
+  if (mode === 'box') {
+    const cycle = 16.0; // 4-4-4-4
+    const cycleIdx = Math.floor(t / cycle);
+    const local = t % cycle;
+    if (local < 4.0) {
+      return { active: true, value01: ease(local / 4.0), phase: 'inhale', phaseLabel: 'Inhale', phaseIndex: cycleIdx * 4 };
+    }
+    if (local < 8.0) {
+      return { active: true, value01: 1.0, phase: 'hold-in', phaseLabel: 'Hold', phaseIndex: cycleIdx * 4 + 1 };
+    }
+    if (local < 12.0) {
+      return { active: true, value01: 1.0 - ease((local - 8.0) / 4.0), phase: 'exhale', phaseLabel: 'Exhale', phaseIndex: cycleIdx * 4 + 2 };
+    }
+    return { active: true, value01: 0.0, phase: 'hold-out', phaseLabel: 'Hold', phaseIndex: cycleIdx * 4 + 3 };
+  }
+
+  // sleep-478: 4s inhale, 7s hold, 8s exhale (19s total)
+  const cycle = 19.0;
+  const cycleIdx = Math.floor(t / cycle);
+  const local = t % cycle;
+  if (local < 4.0) {
+    return { active: true, value01: ease(local / 4.0), phase: 'inhale', phaseLabel: 'Inhale', phaseIndex: cycleIdx * 3 };
+  }
+  if (local < 11.0) {
+    return { active: true, value01: 1.0, phase: 'hold-in', phaseLabel: 'Hold', phaseIndex: cycleIdx * 3 + 1 };
+  }
+  return {
+    active: true,
+    value01: 1.0 - ease((local - 11.0) / 8.0),
+    phase: 'exhale',
+    phaseLabel: 'Exhale',
+    phaseIndex: cycleIdx * 3 + 2,
+  };
+}
+
+export const FREQUENCY_PRESETS: FrequencyPreset[] = [
+  {
+    id: 'schumann',
+    hz: SCHUMANN_AUDIBLE_CARRIER_HZ,
+    pairedModHz: SCHUMANN_MOD_HZ,
+    label: '7.83 Hz',
+    category: 'cosmic',
+    tagline: 'Schumann · 250.56 Hz (32×) carrier',
+    hue: 164,
+  },
+  { id: 'om', hz: 136.1, label: '136.1 Hz', category: 'cosmic', tagline: 'OM · Cosmic Earth Year', hue: 38 },
+  { id: 'sol-174', hz: 174, label: '174 Hz', category: 'solfeggio', tagline: 'Deep Grounding & Relief', hue: 14 },
+  { id: 'sol-285', hz: 285, label: '285 Hz', category: 'solfeggio', tagline: 'Cellular Restoration', hue: 28 },
+  { id: 'sol-396', hz: 396, label: '396 Hz', category: 'solfeggio', tagline: 'Release Tension & Fear', hue: 44 },
+  { id: 'sol-417', hz: 417, label: '417 Hz', category: 'solfeggio', tagline: 'Creative Renewal & Flow', hue: 88 },
+  { id: 'sol-432', hz: 432, label: '432 Hz', category: 'solfeggio', tagline: 'Deep Stillness & Alignment', hue: 258 },
+  { id: 'sol-528', hz: 528, label: '528 Hz', category: 'solfeggio', tagline: 'Heart Coherence & Harmony', hue: 184 },
+  { id: 'sol-639', hz: 639, label: '639 Hz', category: 'solfeggio', tagline: 'Connection & Compassion', hue: 208 },
+  { id: 'sol-741', hz: 741, label: '741 Hz', category: 'solfeggio', tagline: 'Mental Clarity & Detox', hue: 236 },
+  { id: 'sol-852', hz: 852, label: '852 Hz', category: 'solfeggio', tagline: 'Inner Vision & Awakening', hue: 278 },
+  { id: 'sol-963', hz: 963, label: '963 Hz', category: 'solfeggio', tagline: 'Gamma Awakening & Synthesis', hue: 308 },
+];
+
+export const BRAINWAVE_BANDS: readonly BrainwaveBandProfile[] = [
+  {
+    id: 'delta',
+    label: 'Delta',
+    range: '0.5–4 Hz',
+    minHz: 0.8,
+    maxHz: 4.0,
+    defaultTarget: 2.2,
+    startHz: 8.5,
+    returnHz: 1.4,
+    driftAmplitudeHz: 0.9,
+    hue: 232,
+    accentHex: '#818cf8',
+    fadeToBlackOnSleep: true,
+    description: 'Deep restorative sleep, stillness & fade-to-black descent',
+  },
+  {
+    id: 'theta',
+    label: 'Theta',
+    range: '4–8 Hz',
+    minHz: 4.2,
+    maxHz: 7.8,
+    defaultTarget: 5.8,
+    startHz: 10.5,
+    returnHz: 10.5,
+    driftAmplitudeHz: 1.35,
+    hue: 268,
+    accentHex: '#a78bfa',
+    fadeToBlackOnSleep: false,
+    description: 'Dreamlike meditation, intuition & deep creative drift',
+  },
+  {
+    id: 'alpha',
+    label: 'Alpha',
+    range: '8–13 Hz',
+    minHz: 8.0,
+    maxHz: 12.8,
+    defaultTarget: 10.0,
+    startHz: 12.2,
+    returnHz: 10.8,
+    driftAmplitudeHz: 1.4,
+    hue: 184,
+    accentHex: '#22d3ee',
+    fadeToBlackOnSleep: false,
+    description: 'Calm flow, relaxed coherence & effortless focus',
+  },
+  {
+    id: 'beta',
+    label: 'Beta',
+    range: '13–30 Hz',
+    minHz: 13.0,
+    maxHz: 28.0,
+    defaultTarget: 17.5,
+    startHz: 11.5,
+    returnHz: 11.0,
+    driftAmplitudeHz: 3.2,
+    hue: 38,
+    accentHex: '#f5b44a',
+    fadeToBlackOnSleep: false,
+    description: 'Alert cognition, creative momentum & energized clarity',
+  },
+  {
+    id: 'gamma',
+    label: 'Gamma',
+    range: '35–42 Hz',
+    minHz: 35.0,
+    maxHz: 42.0,
+    defaultTarget: 40.0,
+    startHz: 14.0,
+    returnHz: 11.0,
+    driftAmplitudeHz: 2.2,
+    hue: 308,
+    accentHex: '#e879f9',
+    fadeToBlackOnSleep: false,
+    description: 'Peak awareness, neural synchrony & lucid insight',
+  },
+] as const;
+
+export function getBrainwaveBand(id: BrainwaveStateId): BrainwaveBandProfile {
+  return BRAINWAVE_BANDS.find((b) => b.id === id) ?? BRAINWAVE_BANDS[2];
+}
+
+export const DEFAULT_SESSION_CONFIG: SessionConfig = {
+  id: 'default-heart-alpha',
+  name: '528 Hz Heart Coherence & Harmony',
+  durationSec: 1200,
+  carrierHz: 528,
+  voicing: 'harmonic',
+  brainwaveState: 'alpha',
+  dynamicDrift: true,
+  entrainmentMode: 'isochronic',
+  entrainmentCurve: {
+    startHz: 12.0,
+    targetHz: 9.8,
+    returnHz: 10.8,
+    rampInPct: 18,
+    holdPct: 67,
+    rampOutPct: 15,
+  },
+  directTrackModulation: true,
+  directTrackModDepth: 0.25,
+  trackId: 'scene-ocean',
+  secondaryLayers: [],
+  spatialOrbitEnabled: false,
+  spatialOrbitSpeed: 'gentle',
+  breathPacer: 'off',
+  breathPhaseChime: false,
+  carrierVolume: 0.36,
+  entrainmentVolume: 0.3,
+  ambientVolume: 0.62,
+  masterVolume: 0.82,
+  visualMode: 'fractal',
+  sacredGeometryForm: 'flower',
+  visualSymmetry: 6,
+  visualFlowSpeed: 'medium',
+  visualPalette: 'sync',
+  visualAutoMorph: false,
+  baseHue: 184,
+  visualPulseDepth: 0.22,
+};
+
+/** Full 12-Card Healing Frequency Intention Library. */
+export const GUIDED_INTENTIONS: GuidedIntention[] = [
+  {
+    id: 'sol-174-grounding',
+    hzBadge: '174 Hz',
+    title: 'Deep Grounding & Relief',
+    subtitle: 'Soothing sub-octave foundation for physical ease & nervous system calm',
+    bandLabel: 'Delta / Theta',
+    categories: ['delta', 'theta'],
+    defaultSceneLabel: 'Warm Fireside Hearth',
+    accentColor: '#fb7185',
+    config: {
+      name: '174 Hz Deep Grounding & Relief',
+      carrierHz: 174,
+      voicing: 'sub-octave',
+      brainwaveState: 'theta',
+      dynamicDrift: true,
+      entrainmentMode: 'binaural',
+      entrainmentCurve: { startHz: 9.5, targetHz: 4.5, returnHz: 10.5, rampInPct: 20, holdPct: 65, rampOutPct: 15 },
+      baseHue: 14,
+      visualMode: 'ganzfeld',
+      trackId: 'scene-hearth',
+    },
+  },
+  {
+    id: 'sol-285-restoration',
+    hzBadge: '285 Hz',
+    title: 'Cellular Restoration',
+    subtitle: 'Warm regenerative Theta waves over an alpine stream & breeze',
+    bandLabel: 'Theta · 5.5 Hz',
+    categories: ['theta'],
+    defaultSceneLabel: 'Mountain Creek & Breeze',
+    accentColor: '#fb923c',
+    config: {
+      name: '285 Hz Cellular Restoration',
+      carrierHz: 285,
+      voicing: 'harmonic',
+      brainwaveState: 'theta',
+      dynamicDrift: true,
+      entrainmentMode: 'isochronic',
+      entrainmentCurve: { startHz: 10.5, targetHz: 5.5, returnHz: 10.5, rampInPct: 18, holdPct: 67, rampOutPct: 15 },
+      baseHue: 28,
+      visualMode: 'cymatic',
+      trackId: 'scene-creek',
+    },
+  },
+  {
+    id: 'sol-396-release',
+    hzBadge: '396 Hz',
+    title: 'Release Tension & Fear',
+    subtitle: 'Let go of stored stress inside gentle rain wash & Theta drift',
+    bandLabel: 'Theta · 6.0 Hz',
+    categories: ['theta'],
+    defaultSceneLabel: 'Forest Rain & Canopy',
+    accentColor: '#fbbf24',
+    config: {
+      name: '396 Hz Release Tension & Fear',
+      carrierHz: 396,
+      voicing: 'harmonic',
+      brainwaveState: 'theta',
+      dynamicDrift: true,
+      entrainmentMode: 'binaural',
+      entrainmentCurve: { startHz: 10.5, targetHz: 6.0, returnHz: 10.5, rampInPct: 18, holdPct: 67, rampOutPct: 15 },
+      baseHue: 44,
+      visualMode: 'fractal',
+      trackId: 'scene-rain',
+    },
+  },
+  {
+    id: 'sol-417-renewal',
+    hzBadge: '417 Hz',
+    title: 'Creative Renewal & Flow',
+    subtitle: 'Vibrant Beta rhythmic momentum paired with sparkling mountain creek',
+    bandLabel: 'Beta · 16.5 Hz',
+    categories: ['beta'],
+    defaultSceneLabel: 'Mountain Creek & Breeze',
+    accentColor: '#a3e635',
+    config: {
+      name: '417 Hz Creative Renewal & Flow',
+      carrierHz: 417,
+      voicing: 'harmonic',
+      brainwaveState: 'beta',
+      dynamicDrift: true,
+      entrainmentMode: 'isochronic',
+      entrainmentCurve: { startHz: 11.5, targetHz: 16.5, returnHz: 11.0, rampInPct: 16, holdPct: 69, rampOutPct: 15 },
+      baseHue: 88,
+      visualMode: 'volumetric',
+      trackId: 'scene-creek',
+    },
+  },
+  {
+    id: 'sol-432-stillness',
+    hzBadge: '432 Hz',
+    title: 'Deep Stillness & Alignment',
+    subtitle: 'Natural 432 Hz resonance bathed in generative Tibetan singing bowls',
+    bandLabel: 'Theta · 5.8 Hz',
+    categories: ['theta'],
+    defaultSceneLabel: 'Tibetan Singing Bowls',
+    accentColor: '#a78bfa',
+    config: {
+      name: '432 Hz Deep Stillness & Alignment',
+      carrierHz: 432,
+      voicing: 'harmonic',
+      brainwaveState: 'theta',
+      dynamicDrift: true,
+      entrainmentMode: 'binaural',
+      entrainmentCurve: { startHz: 10.5, targetHz: 5.8, returnHz: 10.5, rampInPct: 18, holdPct: 67, rampOutPct: 15 },
+      baseHue: 258,
+      visualMode: 'sacred',
+      trackId: 'scene-bowls',
+    },
+  },
+  {
+    id: 'sol-528-heart',
+    hzBadge: '528 Hz',
+    title: 'Heart Coherence & Harmony',
+    subtitle: 'Luminous 528 Hz Alpha resonance over slow-rolling night ocean surf',
+    bandLabel: 'Alpha · 9.8 Hz',
+    categories: ['alpha'],
+    defaultSceneLabel: 'Night Ocean Surf',
+    accentColor: '#22d3ee',
+    config: {
+      name: '528 Hz Heart Coherence & Harmony',
+      carrierHz: 528,
+      voicing: 'harmonic',
+      brainwaveState: 'alpha',
+      dynamicDrift: true,
+      entrainmentMode: 'isochronic',
+      entrainmentCurve: { startHz: 12.0, targetHz: 9.8, returnHz: 10.8, rampInPct: 18, holdPct: 67, rampOutPct: 15 },
+      baseHue: 184,
+      visualMode: 'cymatic',
+      trackId: 'scene-ocean',
+    },
+  },
+  {
+    id: 'sol-639-compassion',
+    hzBadge: '639 Hz',
+    title: 'Connection & Compassion',
+    subtitle: 'Open-hearted Alpha warmth nestled by a glowing fireside hearth',
+    bandLabel: 'Alpha · 10.2 Hz',
+    categories: ['alpha'],
+    defaultSceneLabel: 'Warm Fireside Hearth',
+    accentColor: '#38bdf8',
+    config: {
+      name: '639 Hz Connection & Compassion',
+      carrierHz: 639,
+      voicing: 'harmonic',
+      brainwaveState: 'alpha',
+      dynamicDrift: true,
+      entrainmentMode: 'isochronic',
+      entrainmentCurve: { startHz: 12.0, targetHz: 10.2, returnHz: 10.8, rampInPct: 18, holdPct: 67, rampOutPct: 15 },
+      baseHue: 208,
+      visualMode: 'cymatic',
+      trackId: 'scene-hearth',
+    },
+  },
+  {
+    id: 'sol-741-clarity',
+    hzBadge: '741 Hz',
+    title: 'Mental Clarity & Detox',
+    subtitle: 'Crisp Beta/Alpha focus sweep accompanied by forest rain & canopy',
+    bandLabel: 'Beta / Alpha',
+    categories: ['beta', 'alpha'],
+    defaultSceneLabel: 'Forest Rain & Canopy',
+    accentColor: '#60a5fa',
+    config: {
+      name: '741 Hz Mental Clarity & Detox',
+      carrierHz: 741,
+      voicing: 'pure',
+      brainwaveState: 'beta',
+      dynamicDrift: true,
+      entrainmentMode: 'isochronic',
+      entrainmentCurve: { startHz: 11.5, targetHz: 15.0, returnHz: 10.8, rampInPct: 16, holdPct: 69, rampOutPct: 15 },
+      baseHue: 236,
+      visualMode: 'volumetric',
+      trackId: 'scene-rain',
+    },
+  },
+  {
+    id: 'sol-852-vision',
+    hzBadge: '852 Hz',
+    title: 'Inner Vision & Awakening',
+    subtitle: 'Expansive Theta-to-Gamma insight inside a vast deep-space cathedral',
+    bandLabel: 'Theta / Gamma',
+    categories: ['theta', 'gamma'],
+    defaultSceneLabel: 'Deep Space Cathedral',
+    accentColor: '#c084fc',
+    config: {
+      name: '852 Hz Inner Vision & Awakening',
+      carrierHz: 852,
+      voicing: 'harmonic',
+      brainwaveState: 'theta',
+      dynamicDrift: true,
+      entrainmentMode: 'binaural',
+      entrainmentCurve: { startHz: 11.0, targetHz: 6.4, returnHz: 10.8, rampInPct: 18, holdPct: 67, rampOutPct: 15 },
+      baseHue: 278,
+      visualMode: 'nebula',
+      trackId: 'scene-space',
+    },
+  },
+  {
+    id: 'sol-963-gamma',
+    hzBadge: '963 Hz',
+    title: 'Gamma Awakening & Synthesis',
+    subtitle: '40 Hz lucid neural synchrony layered with cathedral harmonic fifths',
+    bandLabel: 'Gamma · 40 Hz',
+    categories: ['gamma'],
+    defaultSceneLabel: 'Deep Space Cathedral',
+    accentColor: '#e879f9',
+    config: {
+      name: '963 Hz Gamma Awakening & Synthesis',
+      carrierHz: 963,
+      voicing: 'pure',
+      brainwaveState: 'gamma',
+      dynamicDrift: true,
+      entrainmentMode: 'isochronic',
+      entrainmentCurve: { startHz: 14.0, targetHz: 40.0, returnHz: 11.0, rampInPct: 18, holdPct: 67, rampOutPct: 15 },
+      baseHue: 308,
+      visualMode: 'cymatic',
+      trackId: 'scene-space',
+    },
+  },
+  {
+    id: 'om-136-sleep',
+    hzBadge: '136.1 Hz',
+    title: 'OM Restorative Sleep',
+    subtitle: 'Cosmic Earth OM sub-octave descending into Delta with Fade-to-Black',
+    bandLabel: 'Delta · 2.0 Hz',
+    categories: ['delta'],
+    defaultSceneLabel: 'Night Ocean Surf',
+    accentColor: '#818cf8',
+    config: {
+      name: '136.1 Hz OM Restorative Sleep',
+      carrierHz: 136.1,
+      voicing: 'sub-octave',
+      brainwaveState: 'delta',
+      dynamicDrift: true,
+      entrainmentMode: 'binaural',
+      entrainmentCurve: { startHz: 8.5, targetHz: 2.0, returnHz: 1.2, rampInPct: 24, holdPct: 61, rampOutPct: 15 },
+      baseHue: 232,
+      visualMode: 'ganzfeld',
+      trackId: 'scene-ocean',
+    },
+  },
+  {
+    id: 'schumann-783-earth',
+    hzBadge: '7.83 Hz',
+    title: 'Schumann Earth Grounding',
+    subtitle: '250.56 Hz (32× Schumann) harmonic carrier locked to 7.83 Hz Earth pulse',
+    bandLabel: 'Alpha / Theta · 7.83 Hz',
+    categories: ['alpha', 'theta'],
+    defaultSceneLabel: 'Forest Rain & Canopy',
+    accentColor: '#34d399',
+    config: {
+      name: '7.83 Hz Schumann Earth Grounding',
+      carrierHz: SCHUMANN_AUDIBLE_CARRIER_HZ,
+      voicing: 'harmonic',
+      brainwaveState: 'alpha',
+      dynamicDrift: true,
+      entrainmentMode: 'isochronic',
+      entrainmentCurve: { startHz: 11.0, targetHz: SCHUMANN_MOD_HZ, returnHz: 10.5, rampInPct: 18, holdPct: 67, rampOutPct: 15 },
+      baseHue: 164,
+      visualMode: 'aurora',
+      trackId: 'scene-rain',
+    },
+  },
+];
+
+export interface EvaluateCurveOptions {
+  dynamicDrift?: boolean;
+  brainwaveState?: BrainwaveStateId;
+}
+
+/**
+ * Evaluate the multi-stage brainwave entrainment curve at normalized progress [0..1].
+ * When `dynamicDrift` is enabled, layers smooth incommensurate golden-ratio undulations
+ * inside the chosen brainwave band so 20–30 minute sessions never sit on a flat plateau.
+ */
+export function evaluateEntrainmentHz(
+  curve: EntrainmentCurve,
+  progress01: number,
+  options: EvaluateCurveOptions = {}
+): number {
+  const p = Math.max(0, Math.min(1, progress01));
+  const totalPct = Math.max(1, curve.rampInPct + curve.holdPct + curve.rampOutPct);
+  const rIn = curve.rampInPct / totalPct;
+  const holdEnd = (curve.rampInPct + curve.holdPct) / totalPct;
+
+  let baseHz: number;
+  let driftWindow = 0;
+
+  if (rIn > 0 && p < rIn) {
+    const t = p / rIn;
+    const smooth = 0.5 - 0.5 * Math.cos(Math.PI * t);
+    baseHz = curve.startHz + (curve.targetHz - curve.startHz) * smooth;
+    driftWindow = smooth * 0.35;
+  } else if (p <= holdEnd || holdEnd >= 1) {
+    baseHz = curve.targetHz;
+    const holdSpan = Math.max(0.001, holdEnd - rIn);
+    const u = (p - rIn) / holdSpan;
+    const deepeningDip = -Math.sin(Math.PI * Math.pow(u, 1.15)) * 0.45;
+    driftWindow = 1.0;
+    if (options.dynamicDrift) {
+      const band = options.brainwaveState ? getBrainwaveBand(options.brainwaveState) : null;
+      const amp = band ? band.driftAmplitudeHz : Math.max(0.6, curve.targetHz * 0.16);
+      baseHz += deepeningDip * amp;
+    }
+  } else {
+    const t = (p - holdEnd) / Math.max(0.0001, 1 - holdEnd);
+    const smooth = 0.5 - 0.5 * Math.cos(Math.PI * t);
+    baseHz = curve.targetHz + (curve.returnHz - curve.targetHz) * smooth;
+    driftWindow = (1 - smooth) * 0.35;
+  }
+
+  if (!options.dynamicDrift || driftWindow <= 0.001) {
+    return Math.max(0.5, baseHz);
+  }
+
+  const band = options.brainwaveState ? getBrainwaveBand(options.brainwaveState) : null;
+  const amp = band ? band.driftAmplitudeHz : Math.max(0.6, curve.targetHz * 0.16);
+
+  const phi = 1.61803398875;
+  const sqrt2 = 1.41421356237;
+  const euler = 2.71828182846;
+  const wave =
+    0.52 * Math.sin(p * Math.PI * 2 * (3.0 * phi) + 0.4) +
+    0.31 * Math.cos(p * Math.PI * 2 * (5.0 * sqrt2) - 1.1) +
+    0.17 * Math.sin(p * Math.PI * 2 * (4.0 * euler) + 2.3);
+
+  let drifted = baseHz + wave * amp * driftWindow;
+
+  if (band && p >= rIn && p <= holdEnd) {
+    drifted = Math.max(band.minHz, Math.min(band.maxHz, drifted));
+  }
+
+  return Math.max(0.5, drifted);
+}
