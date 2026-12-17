@@ -2,16 +2,30 @@ import { describe, expect, it } from 'vitest';
 import { DEFAULT_DRAWER_STATES } from '../components/MeditationPlayerTab';
 import {
   DEFAULT_SESSION_CONFIG,
+  SLEEP_FADE_WINDOW_SEC,
+  computeKeyLockAlignment,
+  computeSleepFadeGain,
   evaluateAutoLightJourney,
+  getBreathHapticPattern,
   getEffectiveToneLayers,
+  shouldHoldWakeLock,
   type SessionConfig,
 } from '../data/presets';
+import { bindMediaSessionHandlers } from '../hooks/useMediaSession';
 import {
   DC_BLOCKER_HZ,
   MASTER_LIMITER_THRESHOLD_DB,
   MAX_FX_FEEDBACK,
+  resolveEffectiveCarrierHz,
   resolveSuiteResumeCursor,
 } from './audioEngine';
+import {
+  LAX_DEFAULT_MP3_SAMPLE_RATE,
+  bakeLiveSessionToLax,
+  evaluateLaxGoggleFrame,
+  parseLaxBinary,
+  serializeLaxBinary,
+} from './laxFormat';
 import {
   CHLADNI_CIRCLE_C,
   CHLADNI_CIRCLE_RADIAL_BETA,
@@ -22,14 +36,18 @@ import {
   ChladniModeMorpher,
   SIGNATURE_FREQUENCIES,
   SQUARE_PLATE_MODES,
+  VisualCrossDissolveTracker,
   WAVE_GRID_SIZE,
   WAVE_PDE_C2,
   applyMagneticSnap,
   computeLorentzianPlateModes,
   computeToneLayerNormalization,
   computeWaveSimOmega,
+  estimateParabolicPitchHz,
   formatToneStackSummary,
+  mapCanvasPointerToPlate,
   mapFrequencyToCymaticMode,
+  resolveCymaticDriverTones,
 } from './cymatics';
 import { decodePresetHash, encodePresetHash } from './shareCodec';
 
@@ -616,5 +634,314 @@ describe('Satori Resonance v2.1 — Audio Cursor, Auto Light Journey, Pure Polar
     expect(after.morphT).toBe(1);
     expect(after.isMorphing).toBe(false);
     expect(after.morphAgitation).toBeCloseTo(0, 5);
+  });
+});
+
+describe('Satori Resonance v2.2 Wave A — Key-Lock, Bedside Sleep Sanctuary, Haptics & AVS Live-Mix Baker', () => {
+  it('aligns carrier tones to active R2 suite musical keys via consonant just-intonation intervals', () => {
+    // 528 Hz in C Major (Celestial Temple) -> snaps gently to C5 Root (523.25 Hz)
+    const cMaj = computeKeyLockAlignment(528, 'C Major');
+    expect(cMaj.musicalKey).toBe('C Major');
+    expect(cMaj.intervalLabel).toBe('Root (1:1)');
+    expect(cMaj.alignedHz).toBeCloseTo(523.25, 1);
+    expect(cMaj.fifthHz).toBeCloseTo(cMaj.rootHz * 0.75, 1); // 3/4 = perfect 5th below or 3/2 above
+
+    // 432 Hz in A Minor (Obsidian Drift) -> calibrates A4=432 Hz, zero detune!
+    const aMin = computeKeyLockAlignment(432, 'A Minor');
+    expect(aMin.referenceA4Hz).toBe(432);
+    expect(aMin.alignedHz).toBeCloseTo(432.0, 2);
+    expect(aMin.centsOffset).toBeCloseTo(0, 1);
+
+    // 396 Hz in G Major (closest consonant interval is Perfect 5th D4 ~ 293.66 or G4 = 392.00 Hz Root)
+    const gMaj = computeKeyLockAlignment(396, 'G Major');
+    expect(gMaj.alignedHz).toBeCloseTo(392.0, 1);
+    expect(gMaj.intervalLabel).toBe('Root (1:1)');
+
+    // 417 Hz in D Minor (closest consonant interval is Perfect 5th A4 = 440.00 Hz!)
+    const dMin5th = computeKeyLockAlignment(417, 'D Minor');
+    expect(dMin5th.intervalLabel).toBe('Perfect 5th (3:2)');
+    expect(dMin5th.alignedHz).toBeCloseTo(440.49, 1);
+
+    // No musical key (procedural scene) -> preserves exact baseHz with warm just voicing
+    const noKey = computeKeyLockAlignment(528, null);
+    expect(noKey.alignedHz).toBe(528);
+    expect(noKey.intervalLabel).toBe('Warm Just Voicing');
+
+    // resolveEffectiveCarrierHz respects keyLockHarmonics toggle on R2 suite vs disabled
+    expect(
+      resolveEffectiveCarrierHz(528, { trackId: 'suite-celestial-temple', keyLockHarmonics: false })
+    ).toBe(528);
+    expect(
+      resolveEffectiveCarrierHz(528, { trackId: 'suite-celestial-temple', keyLockHarmonics: true })
+    ).toBeCloseTo(523.25, 1);
+
+    // Share codec round-trips keyLockHarmonics, breathHaptics, and sleepFadeEnabled
+    const waveAHash = encodePresetHash({
+      ...DEFAULT_SESSION_CONFIG,
+      keyLockHarmonics: true,
+      breathPacer: 'coherence',
+      breathHaptics: true,
+      sleepFadeEnabled: true,
+    });
+    const decodedWaveA = decodePresetHash(waveAHash);
+    expect(decodedWaveA).not.toBeNull();
+    expect(decodedWaveA!.keyLockHarmonics).toBe(true);
+    expect(decodedWaveA!.breathHaptics).toBe(true);
+    expect(decodedWaveA!.sleepFadeEnabled).toBe(true);
+  });
+
+  it('binds MediaSession previoustrack & nexttrack handlers and cleans them up on unmount', () => {
+    const registry = new Map<MediaSessionAction, MediaSessionActionHandler | null>();
+    const fakeMs = {
+      setActionHandler(action: MediaSessionAction, handler: MediaSessionActionHandler | null) {
+        registry.set(action, handler);
+      },
+    };
+
+    const calls: string[] = [];
+    const cleanup = bindMediaSessionHandlers(fakeMs, {
+      onPlay: () => calls.push('play'),
+      onPause: () => calls.push('pause'),
+      onStop: () => calls.push('stop'),
+      onPreviousTrack: () => calls.push('prev'),
+      onNextTrack: () => calls.push('next'),
+    });
+
+    registry.get('previoustrack')?.({ action: 'previoustrack' });
+    registry.get('nexttrack')?.({ action: 'nexttrack' });
+    registry.get('play')?.({ action: 'play' });
+    registry.get('pause')?.({ action: 'pause' });
+    registry.get('stop')?.({ action: 'stop' });
+    expect(calls).toEqual(['prev', 'next', 'play', 'pause', 'stop']);
+
+    cleanup();
+    expect(registry.get('previoustrack')).toBeNull();
+    expect(registry.get('nexttrack')).toBeNull();
+    expect(registry.get('play')).toBeNull();
+  });
+
+  it('enforces Sleep Blackout Wake Lock release on finish and silky 3-minute exponential audio sleep fade', () => {
+    // Wake Lock held strictly while playing; released immediately on finish even in Dark / Sleep Blackout
+    expect(shouldHoldWakeLock(true, 'dark', true)).toBe(true);
+    expect(shouldHoldWakeLock(true, 'fractal', false)).toBe(true);
+    expect(shouldHoldWakeLock(false, 'dark', true)).toBe(false);
+    expect(shouldHoldWakeLock(false, 'dark', false)).toBe(false);
+
+    // 3-minute (180s) exponential sleep fade curve
+    expect(SLEEP_FADE_WINDOW_SEC).toBe(180);
+    expect(computeSleepFadeGain(240)).toBe(1.0);
+    expect(computeSleepFadeGain(180)).toBe(1.0);
+    const g120 = computeSleepFadeGain(120);
+    const g60 = computeSleepFadeGain(60);
+    const g10 = computeSleepFadeGain(10);
+    const g0 = computeSleepFadeGain(0);
+    expect(g120).toBeLessThan(1.0);
+    expect(g60).toBeLessThan(g120);
+    expect(g10).toBeLessThan(g60);
+    expect(g0).toBeCloseTo(0.0001, 5);
+  });
+
+  it('provides distinct eyes-closed haptic breath cadence patterns for every breath phase', () => {
+    const inhale = getBreathHapticPattern('inhale');
+    const holdIn = getBreathHapticPattern('hold-in');
+    const exhale = getBreathHapticPattern('exhale');
+    const holdOut = getBreathHapticPattern('hold-out');
+
+    // Inhale is a rising double-pulse [vibrate, pause, vibrate]
+    expect(inhale).toHaveLength(3);
+    expect(inhale[2]).toBeGreaterThan(inhale[0]);
+    // Hold & Exhale are single feather-light pulses
+    expect(holdIn).toHaveLength(1);
+    expect(exhale).toHaveLength(1);
+    expect(holdOut).toHaveLength(1);
+    expect(exhale[0]).toBeGreaterThan(0);
+    expect(holdIn[0]).toBeGreaterThan(0);
+  });
+
+  it('bakes a live 4-tone + 3-layer + Auto Light Journey session into a byte-verified v0.42 .lax & evaluates goggle diffuser frames', () => {
+    const liveCfg: SessionConfig = {
+      ...DEFAULT_SESSION_CONFIG,
+      name: 'Crystalline Theta Live Mix',
+      durationSec: 600,
+      carrierHz: 432,
+      toneLayers: [
+        { id: 't0', hz: 432, level: 0.9, enabled: true },
+        { id: 't1', hz: 528, level: 0.6, enabled: true },
+        { id: 't2', hz: 963, level: 0.45, enabled: true },
+      ],
+      keyLockHarmonics: true,
+      brainwaveState: 'theta',
+      autoLightJourney: true,
+      trackId: 'suite-obsidian-drift',
+      secondaryLayers: [
+        { id: 's0', sceneId: 'scene-rain', volume: 0.35, enabled: true },
+        { id: 's1', sceneId: 'scene-bowls', volume: 0.4, enabled: true },
+      ],
+    };
+
+    const baked = bakeLiveSessionToLax(liveCfg, {
+      mp3Filename: 'Crystalline_Theta_Live_Mix.mp3',
+    });
+
+    expect(baked.version).toBe('0.42');
+    expect(baked.totalDurationDs).toBe(6000);
+    expect(baked.mp3DurationDs).toBe(6000);
+    expect(baked.mp3SampleRate).toBe(LAX_DEFAULT_MP3_SAMPLE_RATE);
+    expect(baked.segments.length).toBeGreaterThanOrEqual(12);
+    expect(baked.segments.every((s) => s.audioPulse === 0)).toBe(true);
+
+    // Exact byte-for-byte v0.42 binary round-trip verification
+    const bytes1 = serializeLaxBinary(baked);
+    const parsed = parseLaxBinary(bytes1);
+    const bytes2 = serializeLaxBinary(parsed);
+    expect(bytes2.byteLength).toBe(bytes1.byteLength);
+    expect(Array.from(bytes2)).toEqual(Array.from(bytes1));
+
+    // Auto Light Journey stage hues are reflected in the baked segments (warm Ramp-In -> deep Hold)
+    expect(baked.segments[0].hue).toBeGreaterThan(10);
+    expect(baked.segments[0].hue).toBeLessThan(90);
+    const midSeg = baked.segments[Math.floor(baked.segments.length / 2)];
+    expect(midSeg.hue).not.toBe(baked.segments[0].hue);
+
+    // Closed-eye Ganzfeld LED Diffuser simulator frame evaluation & soft-diffuser safety cap
+    const fStart = evaluateLaxGoggleFrame(baked, 0.2, true);
+    const fMid = evaluateLaxGoggleFrame(baked, 300, true);
+    expect(fStart.segmentIndex).toBe(0);
+    expect(fMid.segmentIndex).toBeGreaterThan(0);
+    expect(fStart.brightness01).toBeGreaterThanOrEqual(0);
+    expect(fStart.brightness01).toBeLessThanOrEqual(1);
+    expect(fMid.hexColor).toMatch(/^#[0-9a-f]{6}$/i);
+  });
+});
+
+describe('Satori Resonance v2.2 Wave B — Parabolic Pitch Tracking, Touch-to-Plate & Dual-FBO Dissolve', () => {
+  it('estimates sub-bin parabolic FFT pitch accurately, applies exponential damping, and drives muted-carrier cymatics', () => {
+    const sampleRate = 44100;
+    const fftSize = 1024;
+    const binHz = sampleRate / fftSize; // ~43.066 Hz per bin
+
+    const makeBinsForHz = (targetHz: number): Uint8Array => {
+      const bins = new Uint8Array(fftSize / 2);
+      const exactBin = targetHz / binHz;
+      for (let k = 1; k < bins.length; k++) {
+        const dist = k - exactBin;
+        // Gaussian mainlobe + faint noise floor
+        const mag = Math.round(220 * Math.exp(-0.75 * dist * dist) + 4);
+        bins[k] = Math.min(255, mag);
+      }
+      return bins;
+    };
+
+    const est528 = estimateParabolicPitchHz(makeBinsForHz(528), sampleRate, fftSize);
+    expect(est528.rawHz).toBeGreaterThan(522);
+    expect(est528.rawHz).toBeLessThan(534);
+    expect(est528.confidence).toBeGreaterThan(0.6);
+    expect(est528.midEnergy).toBeGreaterThan(0);
+
+    // Exponential damping smoothly glides from 432 Hz toward 528 Hz instead of jumping instantaneously
+    const damped = estimateParabolicPitchHz(makeBinsForHz(528), sampleRate, fftSize, {
+      prevHz: 432,
+      smoothing: 0.15,
+    });
+    expect(damped.hz).toBeGreaterThan(434);
+    expect(damped.hz).toBeLessThan(475);
+
+    // Muted-carrier fallback: drives Cymatic modes 100% from the live tracked music pitch!
+    const mutedDrivers = resolveCymaticDriverTones([{ hz: 528, amp: 1.0 }], {
+      musicRipples: true,
+      carrierMuted: true,
+      trackedPitchHz: 392.0,
+      pitchConfidence: 0.85,
+      musicEnergy: 0.45,
+    });
+    expect(mutedDrivers[0].hz).toBeCloseTo(392.0, 1);
+    expect(mutedDrivers[0].amp).toBeGreaterThan(0.5);
+
+    // Audible-carrier hybrid mode: preserves carrier + blends live tracked music pitch
+    const hybridDrivers = resolveCymaticDriverTones([{ hz: 528, amp: 0.8 }], {
+      musicRipples: true,
+      carrierMuted: false,
+      trackedPitchHz: 392.0,
+      pitchConfidence: 0.85,
+      musicEnergy: 0.45,
+    });
+    expect(hybridDrivers.map((d) => d.hz)).toContain(528);
+    expect(hybridDrivers.map((d) => d.hz)).toContain(392.0);
+
+    // Music Ripples OFF: strictly uses carrier tones only
+    const offDrivers = resolveCymaticDriverTones([{ hz: 528, amp: 1.0 }], {
+      musicRipples: false,
+      carrierMuted: true,
+      trackedPitchHz: 392.0,
+      pitchConfidence: 0.9,
+      musicEnergy: 0.8,
+    });
+    expect(offDrivers).toHaveLength(1);
+    expect(offDrivers[0].hz).toBe(528);
+  });
+
+  it('maps DOM pointer/touch coordinates cleanly to aspect-normalized Wave PDE UVs and Chladni plate boundaries', () => {
+    const desktopRect = { left: 100, top: 50, width: 1280, height: 720 };
+    // Exact center -> uv=(0.5, 0.5), plate=(0, 0), insidePlate=true
+    const center = mapCanvasPointerToPlate(100 + 640, 50 + 360, desktopRect, 'circle');
+    expect(center.uvX).toBeCloseTo(0.5, 5);
+    expect(center.uvY).toBeCloseTo(0.5, 5);
+    expect(center.plateX).toBeCloseTo(0, 5);
+    expect(center.plateY).toBeCloseTo(0, 5);
+    expect(center.insidePlate).toBe(true);
+
+    // Upper half of canvas -> positive WebGL Y-up plateY
+    const upper = mapCanvasPointerToPlate(100 + 640, 50 + 180, desktopRect, 'circle');
+    expect(upper.plateY).toBeCloseTo(0.25, 5);
+    expect(upper.uvY).toBeCloseTo(0.75, 5);
+    expect(upper.insidePlate).toBe(true);
+
+    // Far left letterbox margin on 16:9 -> outside circular & square plate!
+    const margin = mapCanvasPointerToPlate(100 + 40, 50 + 360, desktopRect, 'circle');
+    expect(margin.insidePlate).toBe(false);
+
+    // Corner at (0.40, 0.40) -> inside Square plate (max <= 0.455), outside Circle plate (hypot 0.566 > 0.468)!
+    const cornerX = 100 + 640 + 0.40 * 720;
+    const cornerY = 50 + 360 - 0.40 * 720;
+    expect(mapCanvasPointerToPlate(cornerX, cornerY, desktopRect, 'square').insidePlate).toBe(true);
+    expect(mapCanvasPointerToPlate(cornerX, cornerY, desktopRect, 'circle').insidePlate).toBe(false);
+  });
+
+  it('progresses Dual-FBO optical cross-dissolve smoothly from 0 -> 1 without dipping to black', () => {
+    const tracker = new VisualCrossDissolveTracker<string>(1.0);
+
+    // Initial frame settles immediately on starting mode
+    const s0 = tracker.update('fractal', 0.016);
+    expect(s0.isDissolving).toBe(false);
+    expect(s0.fromKey).toBe('fractal');
+    expect(s0.toKey).toBe('fractal');
+    expect(s0.blend01).toBe(1.0);
+
+    // Switch to Sacred Merkaba -> smooth optical dissolve over 1.0s
+    const sStart = tracker.update('sacred-merkaba', 0.016, 1.0);
+    expect(sStart.isDissolving).toBe(true);
+    expect(sStart.fromKey).toBe('fractal');
+    expect(sStart.toKey).toBe('sacred-merkaba');
+    expect(sStart.blend01).toBeGreaterThan(0);
+    expect(sStart.blend01).toBeLessThan(0.05);
+
+    // Midpoint (~0.5s): blend01 ~ 0.5, both worlds live simultaneously
+    let mid = sStart;
+    for (let i = 0; i < 30; i++) {
+      mid = tracker.update('sacred-merkaba', 0.016, 1.0);
+    }
+    expect(mid.isDissolving).toBe(true);
+    expect(mid.blend01).toBeGreaterThan(0.45);
+    expect(mid.blend01).toBeLessThan(0.55);
+
+    // Complete dissolve -> settles cleanly with fromKey === toKey
+    let done = mid;
+    for (let i = 0; i < 40; i++) {
+      done = tracker.update('sacred-merkaba', 0.016, 1.0);
+    }
+    expect(done.isDissolving).toBe(false);
+    expect(done.fromKey).toBe('sacred-merkaba');
+    expect(done.toKey).toBe('sacred-merkaba');
+    expect(done.blend01).toBe(1.0);
   });
 });

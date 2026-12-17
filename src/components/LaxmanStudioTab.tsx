@@ -18,10 +18,12 @@ import {
 import {
   BRAINWAVE_BANDS,
   SCHUMANN_AUDIBLE_CARRIER_HZ,
+  getEffectiveToneLayers,
   type BrainwaveStateId,
   type SessionConfig,
   getBrainwaveBand,
 } from '../data/presets';
+import { formatToneStackSummary } from '../engine/cymatics';
 import type { SavedStitchAlbumMeta } from '../engine/albumStore';
 import {
   PREBUILT_SESSIONS,
@@ -31,12 +33,14 @@ import {
   type PrebuiltSessionItem,
 } from '../engine/audioEngine';
 import { AudioLibraryPanel } from './AudioLibraryPanel';
+import { AvsGoggleSimulator } from './AvsGoggleSimulator';
 import {
   AUDIO_PULSE_LABELS,
   LAX_DEFAULT_MP3_SAMPLE_RATE,
   PITCH_NAMES,
   WHITE_SWATCH,
   autoGenerateLightJourney,
+  bakeLiveSessionToLax,
   deciHzToHz,
   formatDeciseconds,
   hsvToHex,
@@ -434,6 +438,118 @@ const LaxmanStudioTab: React.FC<LaxmanStudioTabProps> = ({
     });
   };
 
+  const handleBakeLiveMixPair = async () => {
+    try {
+      const liveSnapshot: SessionConfig = {
+        ...config,
+        toneLayers: getEffectiveToneLayers(config).map((t) => ({ ...t })),
+        secondaryLayers: config.secondaryLayers.map((l) => ({ ...l })),
+        entrainmentCurve: { ...config.entrainmentCurve },
+      };
+      setStudioConfig(liveSnapshot);
+
+      const activeRms =
+        liveSnapshot.trackId === 'local'
+          ? localTrack?.rmsEnvelope
+          : suiteAnalysis?.suiteId === liveSnapshot.trackId
+            ? suiteAnalysis.rmsEnvelope
+            : undefined;
+      const targetDurationSec = Math.max(
+        5,
+        Math.round(
+          liveSnapshot.trackId === 'local' && localTrack
+            ? localTrack.durationSec
+            : liveSnapshot.durationSec
+        )
+      );
+      const bakedMp3Name = sanitizeLaxmanFilename(`${liveSnapshot.name || 'Satori_Live_Mix'}.mp3`, '.mp3');
+      const bakedLaxName = sanitizeLaxmanFilename(liveSnapshot.name || 'Satori_Live_Mix', '.lax');
+
+      const bakedLax = bakeLiveSessionToLax(liveSnapshot, {
+        durationSec: targetDurationSec,
+        mp3Filename: bakedMp3Name,
+        rmsEnvelope: activeRms,
+        includeWhiteClimax,
+      });
+      setSession(bakedLax);
+      setSelectedIdx(0);
+      if (bakedLax.segments[0]) onPreviewSegmentVisual(bakedLax.segments[0]);
+
+      const toneSummary = formatToneStackSummary(liveSnapshot.toneLayers);
+      const activeLayerCount = liveSnapshot.secondaryLayers.filter(
+        (l) => l.enabled && l.sceneId && l.sceneId !== 'scene-none' && l.volume > 0.001
+      ).length;
+
+      setExportState({
+        busy: true,
+        stage: `Baking live mix (${toneSummary}${activeLayerCount > 0 ? ` + ${activeLayerCount} layer${activeLayerCount > 1 ? 's' : ''}` : ''})…`,
+        progress: 6,
+        message: null,
+        error: null,
+      });
+
+      const mp3 = await sharedAudioEngine.renderOfflineMp3(liveSnapshot, {
+        durationSecOverride: targetDurationSec,
+        kbps: 192,
+        onStage: (stage, pct) => {
+          setExportState({
+            busy: true,
+            stage:
+              stage === 'rendering'
+                ? `Baking 44.1 kHz live mix (${toneSummary})…`
+                : `Encoding 44.1 kHz CBR MP3 (${pct}%)…`,
+            progress: stage === 'rendering' ? Math.round(pct * 0.4) : 40 + Math.round(pct * 0.6),
+            message: null,
+            error: null,
+          });
+        },
+      });
+
+      let finalized = normalizeSessionTimeline({
+        ...bakedLax,
+        mp3Filename: bakedMp3Name,
+        mp3Reserved0: 0,
+        mp3DurationDs: mp3.durationDs,
+        mp3SampleRate: LAX_DEFAULT_MP3_SAMPLE_RATE,
+      });
+
+      const deltaDs = mp3.durationDs - finalized.totalDurationDs;
+      if (deltaDs !== 0 && finalized.segments.length > 0) {
+        const lastIdx = finalized.segments.length - 1;
+        finalized.segments[lastIdx] = {
+          ...finalized.segments[lastIdx],
+          durationDs: Math.max(10, finalized.segments[lastIdx].durationDs + deltaDs),
+        };
+        finalized = normalizeSessionTimeline(finalized);
+        finalized.mp3DurationDs = mp3.durationDs;
+        finalized.mp3SampleRate = LAX_DEFAULT_MP3_SAMPLE_RATE;
+      }
+
+      setSession(finalized);
+      const laxBytes = serializeLaxBinary(finalized);
+      triggerBinaryDownload(mp3.blob, bakedMp3Name, 'audio/mpeg');
+      window.setTimeout(() => {
+        triggerBinaryDownload(laxBytes, bakedLaxName, 'application/octet-stream');
+      }, 350);
+
+      setExportState({
+        busy: false,
+        stage: '',
+        progress: 100,
+        message: `Baked Live Mix: ${bakedMp3Name} (${(mp3.bytes.byteLength / 1024 / 1024).toFixed(2)} MB, ${toneSummary}${liveSnapshot.keyLockHarmonics ? ' · Key-Lock' : ''}) + ${bakedLaxName} (${finalized.segments.length} segments, ${liveSnapshot.autoLightJourney ? 'Auto Light Journey' : 'Static Hue'}).`,
+        error: null,
+      });
+    } catch (err) {
+      setExportState({
+        busy: false,
+        stage: '',
+        progress: 0,
+        message: null,
+        error: err instanceof Error ? err.message : 'Failed to bake live session pair',
+      });
+    }
+  };
+
   const handleExportMatchedPair = async () => {
     try {
       setExportState({ busy: true, stage: 'Rendering 44.1 kHz audio mix…', progress: 5, message: null, error: null });
@@ -626,6 +742,17 @@ const LaxmanStudioTab: React.FC<LaxmanStudioTabProps> = ({
             >
               <RefreshCw className="h-3.5 w-3.5" />
               Sync from Player
+            </button>
+
+            <button
+              type="button"
+              disabled={exportState.busy}
+              onClick={() => void handleBakeLiveMixPair()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-amber-400 via-amber-300 to-cyan-300 px-3.5 py-2 text-xs font-semibold text-slate-950 shadow-md transition hover:brightness-105 disabled:opacity-50"
+              title={`One-click bake of live Player 4-tone chord (${formatToneStackSummary(getEffectiveToneLayers(config))}), 3-layer soundscape, and Auto Light Journey hue curve into verified v0.42 .lax + 44.1 kHz .mp3`}
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              Bake Live Mix → .lax + .mp3
             </button>
           </div>
         </div>
@@ -833,6 +960,17 @@ const LaxmanStudioTab: React.FC<LaxmanStudioTabProps> = ({
           </div>
         )}
       </section>
+
+      {/* Closed-Eye Ganzfeld LED Diffuser Simulator (lazy-bundled strictly inside AVS Studio) */}
+      <AvsGoggleSimulator
+        session={session}
+        selectedSegmentIdx={selectedIdx}
+        onSelectSegment={(idx) => {
+          setSelectedIdx(idx);
+          const seg = session.segments[idx];
+          if (seg) onPreviewSegmentVisual(seg);
+        }}
+      />
 
       {/* Interactive Timeline / Resizable Table Editor */}
       <section className="studio-card rounded-2xl p-5 sm:p-6">

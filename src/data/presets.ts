@@ -101,6 +101,7 @@ export interface SessionConfig {
   carrierHz: number;
   toneLayers: ToneLayer[];
   voicing: VoicingMode;
+  keyLockHarmonics: boolean;      // align tones to active R2 suite musical key with ±0.08 Hz analog warmth
   brainwaveState: BrainwaveStateId;
   dynamicDrift: boolean;
   entrainmentMode: EntrainmentMode;
@@ -113,6 +114,8 @@ export interface SessionConfig {
   spatialOrbitSpeed: SpatialOrbitSpeed;
   breathPacer: BreathPacerMode;
   breathPhaseChime: boolean;
+  breathHaptics: boolean;         // eyes-closed Android/mobile vibration cues on breath transitions
+  sleepFadeEnabled: boolean;      // silky 3-minute exponential audio sleep fadeout at session end
   carrierVolume: number;
   entrainmentVolume: number;
   ambientVolume: number;
@@ -395,6 +398,7 @@ export const DEFAULT_SESSION_CONFIG: SessionConfig = {
   carrierHz: 528,
   toneLayers: [{ id: 'tone-0', hz: 528, level: 1.0, enabled: true }],
   voicing: 'harmonic',
+  keyLockHarmonics: false,
   brainwaveState: 'alpha',
   dynamicDrift: true,
   entrainmentMode: 'isochronic',
@@ -414,6 +418,8 @@ export const DEFAULT_SESSION_CONFIG: SessionConfig = {
   spatialOrbitSpeed: 'gentle',
   breathPacer: 'off',
   breathPhaseChime: false,
+  breathHaptics: false,
+  sleepFadeEnabled: false,
   carrierVolume: 0.36,
   entrainmentVolume: 0.3,
   ambientVolume: 0.62,
@@ -871,4 +877,162 @@ export function evaluateAutoLightJourney(
     stage,
     stageLabel,
   };
+}
+
+// ============================================================================
+// Wave A (v2.2) Helpers: Key-Lock Harmonics, Sleep Sanctuary, Haptic Breath
+// ============================================================================
+
+export interface KeyLockAlignment {
+  musicalKey: string | null;
+  tonicName: string | null;
+  referenceA4Hz: number;
+  originalHz: number;
+  alignedHz: number;
+  rootHz: number;
+  fifthHz: number;
+  subOctaveHz: number;
+  intervalLabel: 'Root (1:1)' | 'Perfect 5th (3:2)' | 'Sub-Octave (1:2)' | 'Warm Just Voicing';
+  centsOffset: number;
+}
+
+const KEY_SEMITONE_MAP: Record<string, number> = {
+  C: 0,
+  'C#': 1,
+  DB: 1,
+  D: 2,
+  'D#': 3,
+  EB: 3,
+  E: 4,
+  F: 5,
+  'F#': 6,
+  GB: 6,
+  G: 7,
+  'G#': 8,
+  AB: 8,
+  A: 9,
+  'A#': 10,
+  BB: 10,
+  B: 11,
+};
+
+/**
+ * Aligns a carrier frequency gently to the active R2 suite's musical key using consonant
+ * just-intonation intervals (Root 1:1, Perfect Fifth 3:2, or Sub-Octave 1:2) while preserving
+ * the octave register of `baseHz`. Falls back to pure warm just-voicing when no key is active.
+ */
+export function computeKeyLockAlignment(baseHz: number, musicalKey?: string | null): KeyLockAlignment {
+  const safeHz = Math.max(20, Math.min(20000, Number.isFinite(baseHz) ? baseHz : 528));
+  const refA4 = Math.abs(safeHz - 432) < 1.5 ? 432 : 440;
+
+  if (!musicalKey || !musicalKey.trim()) {
+    return {
+      musicalKey: null,
+      tonicName: null,
+      referenceA4Hz: refA4,
+      originalHz: safeHz,
+      alignedHz: Number(safeHz.toFixed(2)),
+      rootHz: Number(safeHz.toFixed(2)),
+      fifthHz: Number((safeHz * 1.5).toFixed(2)),
+      subOctaveHz: Number((safeHz * 0.5).toFixed(2)),
+      intervalLabel: 'Warm Just Voicing',
+      centsOffset: 0,
+    };
+  }
+
+  const m = /^\s*([A-Ga-g][#bB]?)/.exec(musicalKey);
+  const rawTonic = m ? m[1].toUpperCase() : null;
+  const semitone = rawTonic && rawTonic in KEY_SEMITONE_MAP ? KEY_SEMITONE_MAP[rawTonic] : null;
+  if (semitone === null || !rawTonic) {
+    return computeKeyLockAlignment(safeHz, null);
+  }
+
+  // Compute tonic in octave 4 relative to A4 (semitone 9)
+  const tonicOct4 = refA4 * Math.pow(2, (semitone - 9) / 12);
+
+  // Find the closest octave-shifted tonic (root) to safeHz
+  const octShift = Math.round(Math.log2(safeHz / tonicOct4));
+  const rootHz = tonicOct4 * Math.pow(2, octShift);
+  const subOctaveHz = rootHz * 0.5;
+  // Just-intonation Perfect Fifth (3:2) in the closest octave to safeHz
+  const fifthBase = rootHz * 1.5;
+  const fifthLow = fifthBase * 0.5;
+  const fifthHz =
+    Math.abs(Math.log2(safeHz / fifthBase)) <= Math.abs(Math.log2(safeHz / fifthLow))
+      ? fifthBase
+      : fifthLow;
+
+  const candidates: Array<{
+    hz: number;
+    label: KeyLockAlignment['intervalLabel'];
+    cents: number;
+  }> = [
+    { hz: rootHz, label: 'Root (1:1)', cents: 1200 * Math.log2(rootHz / safeHz) },
+    { hz: fifthHz, label: 'Perfect 5th (3:2)', cents: 1200 * Math.log2(fifthHz / safeHz) },
+    { hz: subOctaveHz, label: 'Sub-Octave (1:2)', cents: 1200 * Math.log2(subOctaveHz / safeHz) },
+  ];
+
+  // Pick the closest consonant interval (with slight preference for Root/5th over large octave drops)
+  candidates.sort((a, b) => Math.abs(a.cents) - Math.abs(b.cents));
+  const best = candidates[0];
+
+  const tonicDisplay = rawTonic.length === 2 && rawTonic[1] === 'B' ? `${rawTonic[0]}b` : rawTonic;
+  return {
+    musicalKey: musicalKey.trim(),
+    tonicName: tonicDisplay,
+    referenceA4Hz: refA4,
+    originalHz: safeHz,
+    alignedHz: Number(best.hz.toFixed(2)),
+    rootHz: Number(rootHz.toFixed(2)),
+    fifthHz: Number(fifthHz.toFixed(2)),
+    subOctaveHz: Number(subOctaveHz.toFixed(2)),
+    intervalLabel: best.label,
+    centsOffset: Number(best.cents.toFixed(1)),
+  };
+}
+
+/** Smooth 3-minute exponential perceptual sleep fadeout multiplier in [0.0001..1]. */
+export const SLEEP_FADE_WINDOW_SEC = 180;
+
+export function computeSleepFadeGain(
+  remainingSec: number,
+  fadeWindowSec = SLEEP_FADE_WINDOW_SEC
+): number {
+  const safeWindow = Math.max(1, fadeWindowSec);
+  if (!Number.isFinite(remainingSec) || remainingSec >= safeWindow) return 1.0;
+  if (remainingSec <= 0) return 0.0001;
+  const u = remainingSec / safeWindow; // 1 -> 0
+  // Exponential perceptual loudness glide (~ -60 dB at u = 0)
+  const expGain = Math.exp(-4.6 * (1 - u)) * u;
+  return Math.max(0.0001, Math.min(1.0, expGain));
+}
+
+/**
+ * Pure wake-lock policy: hold Screen Wake Lock strictly while a session is actively playing,
+ * and always release it cleanly once playback finishes (including in Dark & Sleep Blackout modes).
+ */
+export function shouldHoldWakeLock(
+  isPlaying: boolean,
+  _visualMode?: VisualShaderMode,
+  _sleepBlackout = false
+): boolean {
+  return Boolean(isPlaying);
+}
+
+/** Distinct, feather-soft Android/mobile vibration patterns synced to Breath Pacer transitions. */
+export function getBreathHapticPattern(phase: BreathPacerState['phase']): number[] {
+  switch (phase) {
+    case 'inhale':
+      return [28, 55, 48]; // gentle rising double-pulse
+    case 'hold-in':
+      return [18]; // feather-light single tap
+    case 'exhale':
+      return [22]; // calm single release pulse
+    case 'hold-out':
+      return [14]; // whisper grounding tap
+  }
+}
+
+export function supportsHapticVibration(): boolean {
+  return typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function';
 }

@@ -967,3 +967,300 @@ export class ChladniModeMorpher {
     };
   }
 }
+
+// ============================================================================
+// Wave B (v2.2): Parabolic FFT Pitch Tracker, Touch-to-Plate Mapper &
+// Dual-FBO Optical Cross-Dissolve Tracker
+// ============================================================================
+
+export interface MusicPitchEstimate {
+  /** Parabolic-interpolated dominant frequency in Hz (smoothed when prevHz provided). */
+  hz: number;
+  /** Unsmoothed instantaneous peak frequency in Hz (0 when silent). */
+  rawHz: number;
+  /** Normalized peak prominence confidence in [0..1]. */
+  confidence: number;
+  /** Normalized 3-band spectral energies in [0..1]. */
+  lowEnergy: number;
+  midEnergy: number;
+  highEnergy: number;
+  /** Overall weighted musical energy in [0..1]. */
+  energy: number;
+}
+
+/**
+ * Lightweight (< 0.05 ms) parabolic FFT peak pitch tracker & 3-band spectral analyzer.
+ * Extracts the dominant melodic / handpan frequency in [minHz..maxHz] with sub-bin quadratic
+ * interpolation and gentle exponential damping so Chladni & Quantum Field flow musically.
+ */
+export function estimateParabolicPitchHz(
+  freqBins: Uint8Array,
+  sampleRate: number,
+  fftSize: number,
+  options: {
+    minHz?: number;
+    maxHz?: number;
+    prevHz?: number;
+    smoothing?: number;
+  } = {}
+): MusicPitchEstimate {
+  const len = freqBins.length;
+  if (len < 4 || sampleRate <= 0 || fftSize <= 0) {
+    return {
+      hz: options.prevHz ?? 0,
+      rawHz: 0,
+      confidence: 0,
+      lowEnergy: 0,
+      midEnergy: 0,
+      highEnergy: 0,
+      energy: 0,
+    };
+  }
+
+  const binHz = sampleRate / fftSize;
+  const minHz = Math.max(40, options.minHz ?? 85);
+  const maxHz = Math.min(sampleRate * 0.45, options.maxHz ?? 1250);
+  const minBin = Math.max(1, Math.floor(minHz / binHz));
+  const maxBin = Math.min(len - 2, Math.ceil(maxHz / binHz));
+
+  // 3-band spectral energy (Low: 40-220 Hz, Mid: 220-1200 Hz, High: 1200-4500 Hz)
+  const lowEnd = Math.min(len, Math.max(2, Math.round(220 / binHz)));
+  const midEnd = Math.min(len, Math.max(lowEnd + 1, Math.round(1200 / binHz)));
+  const highEnd = Math.min(len, Math.max(midEnd + 1, Math.round(4500 / binHz)));
+
+  let lowSum = 0;
+  let midSum = 0;
+  let highSum = 0;
+  for (let i = 1; i < highEnd; i++) {
+    const v = freqBins[i] / 255;
+    if (i < lowEnd) lowSum += v;
+    else if (i < midEnd) midSum += v;
+    else highSum += v;
+  }
+  const lowEnergy = lowSum / Math.max(1, lowEnd - 1);
+  const midEnergy = midSum / Math.max(1, midEnd - lowEnd);
+  const highEnergy = highSum / Math.max(1, highEnd - midEnd);
+  const energy = Math.min(1, lowEnergy * 0.42 + midEnergy * 0.46 + highEnergy * 0.12);
+
+  // Dominant peak search in musical range with slight melodic presence weighting (favors 140..900 Hz fundamentals)
+  let bestBin = -1;
+  let bestWeighted = 0;
+  let bandMeanSum = 0;
+  let bandCount = 0;
+
+  for (let k = minBin; k <= maxBin; k++) {
+    const mag = freqBins[k] / 255;
+    bandMeanSum += mag;
+    bandCount++;
+    const f = k * binHz;
+    // Gentle vocal/handpan fundamental presence bell so sub-rumble doesn't mask melodies
+    const presence = f < 130 ? 0.72 : f <= 950 ? 1.0 : 0.84;
+    const weighted = mag * presence;
+    if (weighted > bestWeighted) {
+      bestWeighted = weighted;
+      bestBin = k;
+    }
+  }
+
+  const bandMean = bandCount > 0 ? bandMeanSum / bandCount : 0;
+  const peakMag = bestBin >= 0 ? freqBins[bestBin] / 255 : 0;
+
+  if (bestBin <= 0 || peakMag < 0.045) {
+    return {
+      hz: options.prevHz ?? 0,
+      rawHz: 0,
+      confidence: 0,
+      lowEnergy,
+      midEnergy,
+      highEnergy,
+      energy,
+    };
+  }
+
+  // Parabolic quadratic interpolation around peak bin [k-1, k, k+1]
+  const yL = freqBins[bestBin - 1] / 255;
+  const yC = peakMag;
+  const yR = freqBins[bestBin + 1] / 255;
+  const denom = yL - 2 * yC + yR;
+  const delta = Math.abs(denom) > 1e-6 ? Math.max(-0.5, Math.min(0.5, (0.5 * (yL - yR)) / denom)) : 0;
+  const rawHz = Math.max(minHz, Math.min(maxHz, (bestBin + delta) * binHz));
+
+  // Prominence-based confidence in [0..1]
+  const snr = peakMag / Math.max(0.015, bandMean);
+  const confidence = Math.max(0, Math.min(1, (peakMag - 0.04) * 2.1 * Math.min(1, (snr - 1.05) / 1.4)));
+
+  const prevHz = options.prevHz ?? 0;
+  const alpha = Math.max(0.02, Math.min(1, options.smoothing ?? 0.14));
+  const hz =
+    prevHz > 40 && confidence > 0.02
+      ? prevHz + (rawHz - prevHz) * (alpha * (0.35 + 0.65 * confidence))
+      : rawHz;
+
+  return {
+    hz: Number(hz.toFixed(2)),
+    rawHz: Number(rawHz.toFixed(2)),
+    confidence: Number(confidence.toFixed(3)),
+    lowEnergy,
+    midEnergy,
+    highEnergy,
+    energy,
+  };
+}
+
+/**
+ * Resolves the effective physical driver tones for Cymatic modes (`Chladni Sand`, `Water Dish`,
+ * `Cymatic Fractal`, `Quantum Field`) when live Music-to-Cymatics Pitch Tracking is active:
+ * - If synthesized carrier is muted: drives eigenstates 100% from the tracked music pitch!
+ * - If carrier is audible: blends the tracked music pitch as a dynamic live overtone driver.
+ */
+export function resolveCymaticDriverTones(
+  carrierTones: ReadonlyArray<{ hz: number; amp: number }>,
+  options: {
+    musicRipples: boolean;
+    carrierMuted: boolean;
+    trackedPitchHz: number;
+    pitchConfidence: number;
+    musicEnergy: number;
+  }
+): Array<{ hz: number; amp: number }> {
+  const validCarriers = carrierTones
+    .filter((t) => Number.isFinite(t.hz) && t.hz >= 20 && t.amp > 0.002)
+    .slice(0, 4);
+
+  const hasLivePitch =
+    options.musicRipples &&
+    options.trackedPitchHz >= 65 &&
+    options.pitchConfidence >= 0.12 &&
+    options.musicEnergy >= 0.02;
+
+  if (!hasLivePitch) {
+    return validCarriers.length > 0 ? [...validCarriers] : [{ hz: 528, amp: 1.0 }];
+  }
+
+  const musicHz = Math.max(85, Math.min(1250, options.trackedPitchHz));
+
+  // Muted-carrier mode: 100% driven by live R2 suite / user MP3 melodies!
+  if (options.carrierMuted || validCarriers.length === 0) {
+    const primaryAmp = Math.max(0.55, Math.min(1.0, 0.55 + options.musicEnergy * 0.45));
+    if (options.musicEnergy > 0.28) {
+      return [
+        { hz: musicHz, amp: primaryAmp },
+        { hz: Math.min(1250, musicHz * 1.5), amp: primaryAmp * 0.42 },
+      ];
+    }
+    return [{ hz: musicHz, amp: primaryAmp }];
+  }
+
+  // Hybrid mode: blend live tracked pitch gently alongside the healing carrier stack
+  const musicDriveAmp = Math.max(
+    0.16,
+    Math.min(0.68, options.pitchConfidence * (0.32 + options.musicEnergy * 0.55))
+  );
+  const combined = [...validCarriers.slice(0, 3), { hz: musicHz, amp: musicDriveAmp }];
+  return combined;
+}
+
+export interface PlatePointerCoords {
+  /** Wave PDE FBO UV in [0..1], centered at (0.5, 0.5). */
+  uvX: number;
+  uvY: number;
+  /** Chladni plate centered coordinates in [-0.45..0.45], Y-up (matching WebGL gl_FragCoord). */
+  plateX: number;
+  plateY: number;
+  /** True when the pointer lies physically inside the Circle/Polar or Square plate boundary. */
+  insidePlate: boolean;
+}
+
+/**
+ * Maps a DOM pointer/touch event `(clientX, clientY)` onto the exact WebGL2 Cymatic plate coordinate
+ * system (matching `(gl_FragCoord.xy - 0.5 * uResolution) / min(uResolution.x, uResolution.y)`).
+ */
+export function mapCanvasPointerToPlate(
+  clientX: number,
+  clientY: number,
+  rect: { left: number; top: number; width: number; height: number },
+  geometry: 'circle' | 'polar' | 'square'
+): PlatePointerCoords {
+  const w = Math.max(1, rect.width);
+  const h = Math.max(1, rect.height);
+  const minDim = Math.min(w, h);
+  const localX = clientX - rect.left;
+  const localY = clientY - rect.top;
+
+  // WebGL Y-up centered aspect-normalized coordinates matching shader `uv`
+  const plateX = (localX - 0.5 * w) / minDim;
+  const plateY = (0.5 * h - localY) / minDim;
+
+  const uvX = plateX + 0.5;
+  const uvY = plateY + 0.5;
+
+  const insidePlate =
+    geometry === 'square'
+      ? Math.max(Math.abs(plateX), Math.abs(plateY)) <= 0.455
+      : Math.hypot(plateX, plateY) <= 0.468;
+
+  return { uvX, uvY, plateX, plateY, insidePlate };
+}
+
+export interface CrossDissolveSnapshot<T extends string = string> {
+  fromKey: T;
+  toKey: T;
+  /** Smoothstepped optical blend factor 0 (100% fromKey) -> 1 (100% toKey). */
+  blend01: number;
+  /** True while rendering BOTH FBOs for a live optical cross-dissolve. */
+  isDissolving: boolean;
+}
+
+/**
+ * Pure Dual-FBO optical cross-dissolve state machine (zero dip to black across
+ * Auto-Morph, Sacred Cycle, and manual visual mode switches).
+ */
+export class VisualCrossDissolveTracker<T extends string = string> {
+  private fromKey: T | null = null;
+  private toKey: T | null = null;
+  private rawT = 1.0;
+  private durationSec: number;
+
+  constructor(defaultDurationSec = 1.25) {
+    this.durationSec = Math.max(0.15, defaultDurationSec);
+  }
+
+  public reset(): void {
+    this.fromKey = null;
+    this.toKey = null;
+    this.rawT = 1.0;
+  }
+
+  public update(targetKey: T, dtSec: number, overrideDurationSec?: number): CrossDissolveSnapshot<T> {
+    const safeDt = Math.max(0, Math.min(0.1, Number.isFinite(dtSec) ? dtSec : 0.016));
+    if (this.toKey === null || this.fromKey === null) {
+      this.fromKey = targetKey;
+      this.toKey = targetKey;
+      this.rawT = 1.0;
+      return { fromKey: targetKey, toKey: targetKey, blend01: 1.0, isDissolving: false };
+    }
+
+    if (targetKey !== this.toKey) {
+      this.durationSec = Math.max(0.15, overrideDurationSec ?? this.durationSec);
+      this.fromKey = this.toKey;
+      this.toKey = targetKey;
+      this.rawT = 0.0;
+    }
+
+    if (this.rawT < 1.0) {
+      this.rawT = Math.min(1.0, this.rawT + safeDt / this.durationSec);
+      if (this.rawT >= 1.0) {
+        this.fromKey = this.toKey;
+      }
+    }
+
+    const t = Math.max(0, Math.min(1, this.rawT));
+    const blend01 = t * t * (3 - 2 * t);
+    return {
+      fromKey: this.fromKey,
+      toKey: this.toKey,
+      blend01,
+      isDissolving: this.fromKey !== this.toKey && t < 1.0,
+    };
+  }
+}

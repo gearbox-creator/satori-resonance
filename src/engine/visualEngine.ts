@@ -9,10 +9,12 @@ import type {
 } from '../data/presets';
 import {
   ChladniModeMorpher,
+  VisualCrossDissolveTracker,
   WAVE_GRID_SIZE,
   WAVE_PDE_C2,
   computeLorentzianPlateModes,
   computeWaveSimOmega,
+  resolveCymaticDriverTones,
   type ChladniMorphSnapshot,
 } from './cymatics';
 
@@ -27,6 +29,17 @@ export interface VisualRenderState {
   cymaticScale: number;      // 0.5..6.0 virtual plate scale / zoom
   cymaticMusicRipples: boolean;
   musicRippleSample: number;
+  trackedMusicHz?: number;
+  trackedMusicConfidence?: number;
+  musicEnergy?: number;
+  carrierAudible?: boolean;
+  touchUvX?: number;
+  touchUvY?: number;
+  touchPlateX?: number;
+  touchPlateY?: number;
+  touchVelX?: number;
+  touchVelY?: number;
+  touchForce?: number;
   scatterSandNonce: number;
   quantumOrbitYaw: number;   // radians, interactive 3D camera yaw
   quantumOrbitPitch: number; // radians, interactive 3D camera pitch
@@ -276,6 +289,8 @@ uniform float uDriveSym;
 uniform float uDriveSym2;
 uniform float uC2;
 uniform int   uClear;
+uniform vec2  uTouchUv;
+uniform float uTouchStrength;
 
 float decodeU(float v) {
   return (uIsFloat == 1) ? v : (v - 0.5) * 4.0;
@@ -369,6 +384,12 @@ void main() {
     float azimSq = smoothAzim(ang, uDriveSym, 0.0);
     float sqMode = 0.60 * cos(4.0 * ang) + 0.40 * azimSq;
     uNext += uDriveRim * edgeBand * sqMode * 0.095;
+  }
+
+  // Touch-to-Resonate interactive water ripple injection (drag or tap directly on Water Dish)
+  if (uTouchStrength > 0.001) {
+    float dT = length(vUv - uTouchUv);
+    uNext += uTouchStrength * exp(-(dT * dT) / 0.00125) * 0.42;
   }
 
   // Soft ceiling for absolute CFL numerical safety
@@ -507,6 +528,9 @@ uniform float uResonanceSharpness; // 0..1 (~1 on exact brass plate eigenfrequen
 uniform int   uScatter;            // 1 = instant manual scatter kick all 32,000 grains
 uniform float uAgitation;          // 0..1 manual frequency-sweep shake
 uniform float uSeed;
+uniform vec2  uTouchPos;           // Finger/pointer pos in plate coords [-0.45..0.45]
+uniform vec2  uTouchVel;           // Pointer drag velocity vector
+uniform float uTouchForce;         // 0..1 touch interaction strength
 
 out vec4 vOutGrain;
 
@@ -603,6 +627,25 @@ void main() {
   float shimmerAmp = 0.00016 + offResJitter + morphBurst * 0.0068 + 0.0032 * smoothstep(0.06, 0.58, localPsi) + uAgitation * 0.009;
   pos += rnd * shimmerAmp;
 
+  // Touch-to-Resonate finger parting & organic swirl across the 32,000 Chladni grains
+  float touchAgBoost = 0.0;
+  if (uTouchForce > 0.005) {
+    vec2 toGrain = pos - uTouchPos;
+    float dist = length(toGrain);
+    float radius = 0.115;
+    if (dist < radius) {
+      float falloff = smoothstep(radius, 0.0, dist);
+      float f2 = falloff * falloff;
+      vec2 radialDir = (dist > 1e-4) ? (toGrain / dist) : normalize(rnd + vec2(0.01));
+      vec2 swirlDir = vec2(-radialDir.y, radialDir.x);
+      vec2 pushVec = radialDir * (0.044 * f2 * uTouchForce)
+                   + uTouchVel * (0.38 * falloff * uTouchForce)
+                   + swirlDir * (0.016 * f2 * uTouchForce);
+      pos += clamp(pushVec, vec2(-0.08), vec2(0.08));
+      touchAgBoost = falloff * uTouchForce * 0.85;
+    }
+  }
+
   if (uGeom != 1) {
     float rP = length(pos);
     if (rP > 0.442) pos *= 0.442 / rP;
@@ -613,7 +656,7 @@ void main() {
   float travel = length(targetPos - prevPos);
   float offResAg = (1.0 - clamp(uResonanceSharpness, 0.0, 1.0)) * 0.16;
   float targetAg = clamp(
-    smoothstep(0.14, 0.65, localPsi) + travel * 9.5 + morphBurst * 0.48 + uAgitation * 0.45 + offResAg,
+    smoothstep(0.14, 0.65, localPsi) + travel * 9.5 + morphBurst * 0.48 + uAgitation * 0.45 + offResAg + touchAgBoost,
     0.0,
     1.0
   );
@@ -2226,29 +2269,112 @@ function flowSpeedToScalar(speed: VisualFlowSpeed): number {
   }
 }
 
+// ============================================================================
+// Wave B (v2.2): Dual-FBO Optical Cross-Dissolve & Quarter-Res Velvet Bloom
+// ============================================================================
+
+interface SingleFbo {
+  tex: WebGLTexture;
+  fbo: WebGLFramebuffer;
+  width: number;
+  height: number;
+}
+
+interface PostFxResources {
+  sceneA: SingleFbo;
+  sceneB: SingleFbo;
+  bloomA: SingleFbo;
+  bloomB: SingleFbo;
+  bloomHProgram: WebGLProgram;
+  bloomHUniforms: Record<string, WebGLUniformLocation | null>;
+  bloomVProgram: WebGLProgram;
+  bloomVUniforms: Record<string, WebGLUniformLocation | null>;
+  compositeProgram: WebGLProgram;
+  compositeUniforms: Record<string, WebGLUniformLocation | null>;
+}
+
+const POST_BLOOM_H_FS_SRC = `#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 fragColor;
+
+uniform sampler2D uSceneA;
+uniform sampler2D uSceneB;
+uniform float uDissolve;
+uniform int   uIsDissolving;
+uniform vec2  uTexel;
+
+vec3 sampleHighlight(vec2 uv) {
+  vec3 c = (uIsDissolving == 1)
+    ? mix(texture(uSceneA, uv).rgb, texture(uSceneB, uv).rgb, uDissolve)
+    : texture(uSceneB, uv).rgb;
+  float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+  float mask = smoothstep(0.42, 0.94, luma);
+  return c * mask;
+}
+
+void main() {
+  vec3 sum = sampleHighlight(vUv) * 0.28;
+  sum += (sampleHighlight(vUv + vec2(uTexel.x * 1.4, 0.0)) + sampleHighlight(vUv - vec2(uTexel.x * 1.4, 0.0))) * 0.23;
+  sum += (sampleHighlight(vUv + vec2(uTexel.x * 3.2, 0.0)) + sampleHighlight(vUv - vec2(uTexel.x * 3.2, 0.0))) * 0.13;
+  fragColor = vec4(sum, 1.0);
+}
+`;
+
+const POST_BLOOM_V_FS_SRC = `#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 fragColor;
+
+uniform sampler2D uBloomTex;
+uniform vec2 uTexel;
+
+void main() {
+  vec3 sum = texture(uBloomTex, vUv).rgb * 0.28;
+  sum += (texture(uBloomTex, vUv + vec2(0.0, uTexel.y * 1.4)).rgb + texture(uBloomTex, vUv - vec2(0.0, uTexel.y * 1.4)).rgb) * 0.23;
+  sum += (texture(uBloomTex, vUv + vec2(0.0, uTexel.y * 3.2)).rgb + texture(uBloomTex, vUv - vec2(0.0, uTexel.y * 3.2)).rgb) * 0.13;
+  fragColor = vec4(sum, 1.0);
+}
+`;
+
+const POST_COMPOSITE_FS_SRC = `#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 fragColor;
+
+uniform sampler2D uSceneA;
+uniform sampler2D uSceneB;
+uniform sampler2D uBloomTex;
+uniform float uDissolve;
+uniform int   uIsDissolving;
+uniform float uBloomStrength;
+
+void main() {
+  vec3 base = (uIsDissolving == 1)
+    ? mix(texture(uSceneA, vUv).rgb, texture(uSceneB, vUv).rgb, uDissolve)
+    : texture(uSceneB, vUv).rgb;
+  vec3 bloom = texture(uBloomTex, vUv).rgb;
+  // Soft screen-like velvet bloom that preserves deep obsidian shadows without blowing out highlights
+  vec3 combined = base + bloom * uBloomStrength * (1.0 - base * 0.35);
+  fragColor = vec4(clamp(combined, 0.0, 1.0), 1.0);
+}
+`;
+
 /**
- * Resolve which lightweight cached shader program to draw and its smooth fade opacity (0..1).
- * For Auto-Morph and Sacred Cycle All, smoothly fades down to obsidian and blooms into the next
- * cached program so we never run two heavy shaders simultaneously inside one mega-program.
+ * Resolve which lightweight cached shader program to draw and its optical cross-dissolve duration.
+ * Dual-FBO cross-dissolve handles Auto-Morph, Sacred Cycle, and manual mode switches smoothly with zero dip to black.
  */
 function resolveActiveProgram(
   state: VisualRenderState,
   shaderTime: number
-): { key: ShaderKey | 'dark'; fade: number } {
-  if (state.mode === 'dark') return { key: 'dark', fade: 1.0 };
-  if (state.mode === 'ganzfeld') return { key: 'ganzfeld', fade: 1.0 };
+): { key: ShaderKey | 'dark'; fade: number; dissolveSec: number } {
+  if (state.mode === 'dark') return { key: 'dark', fade: 1.0, dissolveSec: 0.75 };
+  if (state.mode === 'ganzfeld') return { key: 'ganzfeld', fade: 1.0, dissolveSec: 1.1 };
 
   if (state.autoMorph) {
     const segDurationSec = 36.0;
     const total = shaderTime / segDurationSec + state.progress01 * 2.0;
     const idx = Math.floor(total) % AUTO_MORPH_WORLDS.length;
-    const frac = total - Math.floor(total);
-    // Smooth 2.2s fade-in at start of segment & 2.2s fade-out at end of segment
-    const fadeEdge = 2.2 / segDurationSec;
-    let fade = 1.0;
-    if (frac < fadeEdge) fade = frac / fadeEdge;
-    else if (frac > 1.0 - fadeEdge) fade = (1.0 - frac) / fadeEdge;
-    const eased = 0.5 - 0.5 * Math.cos(Math.PI * Math.max(0, Math.min(1, fade)));
     const world = AUTO_MORPH_WORLDS[idx];
     const resolved =
       world === 'cymatic'
@@ -2258,25 +2384,19 @@ function resolveActiveProgram(
             ? 'quantum-field'
             : 'cymatic'
         : world;
-    return { key: resolved, fade: eased };
+    return { key: resolved, fade: 1.0, dissolveSec: 2.4 };
   }
 
   if (state.mode === 'sacred') {
-    if (state.sacredForm === 'flower') return { key: 'sacred-flower', fade: 1.0 };
-    if (state.sacredForm === 'merkaba') return { key: 'sacred-merkaba', fade: 1.0 };
-    if (state.sacredForm === 'tree') return { key: 'sacred-tree', fade: 1.0 };
+    if (state.sacredForm === 'flower') return { key: 'sacred-flower', fade: 1.0, dissolveSec: 1.05 };
+    if (state.sacredForm === 'merkaba') return { key: 'sacred-merkaba', fade: 1.0, dissolveSec: 1.05 };
+    if (state.sacredForm === 'tree') return { key: 'sacred-tree', fade: 1.0, dissolveSec: 1.05 };
 
-    // Cycle All: smooth fade transition between Flower of Life -> Spinning Merkaba -> Tree of Life
+    // Cycle All: Dual-FBO optical cross-dissolve between Flower of Life -> Spinning Merkaba -> Tree of Life
     const segDurationSec = 28.0;
     const total = shaderTime / segDurationSec + state.progress01 * 1.5;
     const idx = Math.floor(total) % SACRED_CYCLE_FORMS.length;
-    const frac = total - Math.floor(total);
-    const fadeEdge = 2.0 / segDurationSec;
-    let fade = 1.0;
-    if (frac < fadeEdge) fade = frac / fadeEdge;
-    else if (frac > 1.0 - fadeEdge) fade = (1.0 - frac) / fadeEdge;
-    const eased = 0.5 - 0.5 * Math.cos(Math.PI * Math.max(0, Math.min(1, fade)));
-    return { key: SACRED_CYCLE_FORMS[idx], fade: eased };
+    return { key: SACRED_CYCLE_FORMS[idx], fade: 1.0, dissolveSec: 2.2 };
   }
 
   if (state.mode === 'cymatic') {
@@ -2286,10 +2406,10 @@ function resolveActiveProgram(
         : state.cymaticMedium === 'quantum'
           ? 'quantum-field'
           : 'cymatic';
-    return { key, fade: 1.0 };
+    return { key, fade: 1.0, dissolveSec: 1.0 };
   }
 
-  return { key: state.mode as ShaderKey, fade: 1.0 };
+  return { key: state.mode as ShaderKey, fade: 1.0, dissolveSec: 1.05 };
 }
 
 export class HolographicVisualEngine {
@@ -2302,6 +2422,8 @@ export class HolographicVisualEngine {
   private waveSim: WaveSimResources | null = null;
   private sandParticles: SandParticleResources | null = null;
   private quantumField: QuantumFieldResources | null = null;
+  private postFx: PostFxResources | null = null;
+  private dissolveTracker = new VisualCrossDissolveTracker<ShaderKey | 'dark'>(1.1);
   private tonePhases: [number, number, number, number] = [0, 0, 0, 0];
   private lastToneSig = '';
   private lastCymaticScale = 1.0;
@@ -2310,6 +2432,7 @@ export class HolographicVisualEngine {
   private lastScatterNonce = 0;
   private chladniMorpher = new ChladniModeMorpher();
   private contextLost = false;
+  private renderPaused = false;
 
   private rafId: number | null = null;
   private lastRafMs = 0;
@@ -2363,6 +2486,8 @@ export class HolographicVisualEngine {
     this.waveSim = null;
     this.sandParticles = null;
     this.quantumField = null;
+    this.postFx = null;
+    this.dissolveTracker.reset();
     this.vertexShader = null;
     this.vao = null;
     this.emitDiagnostics(true);
@@ -2540,6 +2665,8 @@ export class HolographicVisualEngine {
       'uDriveSym2',
       'uC2',
       'uClear',
+      'uTouchUv',
+      'uTouchStrength',
     ]);
 
     if (!waveLinked) {
@@ -2622,6 +2749,9 @@ export class HolographicVisualEngine {
       'uScatter',
       'uAgitation',
       'uSeed',
+      'uTouchPos',
+      'uTouchVel',
+      'uTouchForce',
     ] as const;
     const updateUniforms: Record<string, WebGLUniformLocation | null> = {};
     for (const name of updateUniformNames) {
@@ -2798,6 +2928,9 @@ export class HolographicVisualEngine {
       gl.uniform1i(uu.uScatter, scatterFlag);
       gl.uniform1f(uu.uAgitation, agitation);
       gl.uniform1f(uu.uSeed, seed);
+      gl.uniform2f(uu.uTouchPos, state.touchPlateX ?? 0, state.touchPlateY ?? 0);
+      gl.uniform2f(uu.uTouchVel, state.touchVelX ?? 0, state.touchVelY ?? 0);
+      gl.uniform1f(uu.uTouchForce, state.touchForce ?? 0);
 
       gl.bindVertexArray(sand.vaos[sand.readIdx]);
       gl.bindBuffer(gl.ARRAY_BUFFER, null);
@@ -3070,12 +3203,174 @@ export class HolographicVisualEngine {
     gl.uniform1f(pu.uFft, state.fftEnergy);
     gl.uniform1f(pu.uMusicRipple, this.smoothedMusicDrive);
     gl.uniform1f(pu.uFade, fade);
-    gl.uniform1fv(pu.uToneHz, state.toneHz);
-    gl.uniform1fv(pu.uToneAmp, state.toneAmp);
-    gl.uniform1i(pu.uToneCount, Math.max(1, Math.min(4, state.toneCount)));
+    const qfDriverTones = this.getEffectiveDriverTones(state);
+    const qfHz: [number, number, number, number] = [
+      qfDriverTones[0]?.hz ?? state.toneHz[0],
+      qfDriverTones[1]?.hz ?? 0,
+      qfDriverTones[2]?.hz ?? 0,
+      qfDriverTones[3]?.hz ?? 0,
+    ];
+    const qfAmp: [number, number, number, number] = [
+      qfDriverTones[0]?.amp ?? 1.0,
+      qfDriverTones[1]?.amp ?? 0,
+      qfDriverTones[2]?.amp ?? 0,
+      qfDriverTones[3]?.amp ?? 0,
+    ];
+    gl.uniform1fv(pu.uToneHz, qfHz);
+    gl.uniform1fv(pu.uToneAmp, qfAmp);
+    gl.uniform1i(pu.uToneCount, Math.max(1, Math.min(4, qfDriverTones.length)));
     gl.drawArrays(gl.POINTS, 0, qf.pointCount);
     gl.disable(gl.BLEND);
     gl.bindVertexArray(null);
+  }
+
+  /**
+   * Resolves effective driver tones for Cymatic modes (Chladni Sand, Water Dish, Cymatic Fractal,
+   * Quantum Field), incorporating live parabolic-FFT pitch tracking when Music Ripples is enabled.
+   */
+  private getEffectiveDriverTones(state: VisualRenderState): Array<{ hz: number; amp: number }> {
+    const carrierCount = Math.max(1, Math.min(4, state.toneCount));
+    const carriers: Array<{ hz: number; amp: number }> = [];
+    for (let i = 0; i < carrierCount; i++) {
+      carriers.push({ hz: state.toneHz[i], amp: state.toneAmp[i] });
+    }
+    return resolveCymaticDriverTones(carriers, {
+      musicRipples: state.cymaticMusicRipples && state.isPlaying,
+      carrierMuted: state.carrierAudible === false,
+      trackedPitchHz: state.trackedMusicHz ?? 0,
+      pitchConfidence: state.trackedMusicConfidence ?? 0,
+      musicEnergy: state.musicEnergy ?? 0,
+    });
+  }
+
+  private createSingleFbo(gl: WebGL2RenderingContext, width: number, height: number): SingleFbo | null {
+    const w = Math.max(16, Math.floor(width));
+    const h = Math.max(16, Math.floor(height));
+    const tex = gl.createTexture();
+    const fbo = gl.createFramebuffer();
+    if (!tex || !fbo) {
+      if (tex) gl.deleteTexture(tex);
+      if (fbo) gl.deleteFramebuffer(fbo);
+      return null;
+    }
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    if (!ok) {
+      gl.deleteTexture(tex);
+      gl.deleteFramebuffer(fbo);
+      return null;
+    }
+    return { tex, fbo, width: w, height: h };
+  }
+
+  private deleteSingleFbo(gl: WebGL2RenderingContext, target: SingleFbo): void {
+    gl.deleteTexture(target.tex);
+    gl.deleteFramebuffer(target.fbo);
+  }
+
+  private disposePostFx(): void {
+    if (!this.gl || !this.postFx) return;
+    const gl = this.gl;
+    this.deleteSingleFbo(gl, this.postFx.sceneA);
+    this.deleteSingleFbo(gl, this.postFx.sceneB);
+    this.deleteSingleFbo(gl, this.postFx.bloomA);
+    this.deleteSingleFbo(gl, this.postFx.bloomB);
+    gl.deleteProgram(this.postFx.bloomHProgram);
+    gl.deleteProgram(this.postFx.bloomVProgram);
+    gl.deleteProgram(this.postFx.compositeProgram);
+    this.postFx = null;
+  }
+
+  /** Lazily allocate / resize reusable Dual-FBO cross-dissolve + quarter-res Velvet Bloom buffers. */
+  private ensurePostFx(width: number, height: number): PostFxResources | null {
+    if (!this.gl || !this.vertexShader || this.gl.isContextLost()) return null;
+    const gl = this.gl;
+    const w = Math.max(32, width);
+    const h = Math.max(32, height);
+    const bw = Math.max(48, Math.floor(w / 4));
+    const bh = Math.max(48, Math.floor(h / 4));
+
+    if (this.postFx) {
+      if (this.postFx.sceneA.width === w && this.postFx.sceneA.height === h) {
+        return this.postFx;
+      }
+      // Resize textures cleanly in-place without recompiling shaders
+      const resizeTarget = (t: SingleFbo, nw: number, nh: number) => {
+        gl.bindTexture(gl.TEXTURE_2D, t.tex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, nw, nh, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+        t.width = nw;
+        t.height = nh;
+      };
+      resizeTarget(this.postFx.sceneA, w, h);
+      resizeTarget(this.postFx.sceneB, w, h);
+      resizeTarget(this.postFx.bloomA, bw, bh);
+      resizeTarget(this.postFx.bloomB, bw, bh);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      return this.postFx;
+    }
+
+    const sceneA = this.createSingleFbo(gl, w, h);
+    const sceneB = this.createSingleFbo(gl, w, h);
+    const bloomA = this.createSingleFbo(gl, bw, bh);
+    const bloomB = this.createSingleFbo(gl, bw, bh);
+    if (!sceneA || !sceneB || !bloomA || !bloomB) {
+      if (sceneA) this.deleteSingleFbo(gl, sceneA);
+      if (sceneB) this.deleteSingleFbo(gl, sceneB);
+      if (bloomA) this.deleteSingleFbo(gl, bloomA);
+      if (bloomB) this.deleteSingleFbo(gl, bloomB);
+      return null;
+    }
+
+    const bhLinked = this.linkSimpleProgram(gl, POST_BLOOM_H_FS_SRC, [
+      'uSceneA',
+      'uSceneB',
+      'uDissolve',
+      'uIsDissolving',
+      'uTexel',
+    ]);
+    const bvLinked = this.linkSimpleProgram(gl, POST_BLOOM_V_FS_SRC, ['uBloomTex', 'uTexel']);
+    const compLinked = this.linkSimpleProgram(gl, POST_COMPOSITE_FS_SRC, [
+      'uSceneA',
+      'uSceneB',
+      'uBloomTex',
+      'uDissolve',
+      'uIsDissolving',
+      'uBloomStrength',
+    ]);
+
+    if (!bhLinked || !bvLinked || !compLinked) {
+      this.deleteSingleFbo(gl, sceneA);
+      this.deleteSingleFbo(gl, sceneB);
+      this.deleteSingleFbo(gl, bloomA);
+      this.deleteSingleFbo(gl, bloomB);
+      if (bhLinked) gl.deleteProgram(bhLinked.program);
+      if (bvLinked) gl.deleteProgram(bvLinked.program);
+      if (compLinked) gl.deleteProgram(compLinked.program);
+      return null;
+    }
+
+    this.postFx = {
+      sceneA,
+      sceneB,
+      bloomA,
+      bloomB,
+      bloomHProgram: bhLinked.program,
+      bloomHUniforms: bhLinked.uniforms,
+      bloomVProgram: bvLinked.program,
+      bloomVUniforms: bvLinked.uniforms,
+      compositeProgram: compLinked.program,
+      compositeUniforms: compLinked.uniforms,
+    };
+    return this.postFx;
   }
 
   /** Step the 256x256 GPU 2D Wave PDE (7 CFL-stable substeps). */
@@ -3121,6 +3416,8 @@ export class HolographicVisualEngine {
       gl.uniform1f(wu.uDriveSym2, 4.0);
       gl.uniform1f(wu.uC2, WAVE_PDE_C2);
       gl.uniform1i(wu.uClear, 1);
+      gl.uniform2f(wu.uTouchUv, 0.5, 0.5);
+      gl.uniform1f(wu.uTouchStrength, 0.0);
 
       for (let i = 0; i < 2; i++) {
         gl.bindFramebuffer(gl.FRAMEBUFFER, sim.waveFbo.fbos[i]);
@@ -3136,22 +3433,25 @@ export class HolographicVisualEngine {
 
     // Scale omega by (256 / gridSize) so physical standing-wave wavelength matches identically on 384 vs 256
     const gridDispersionScale = WAVE_GRID_SIZE / sim.gridSize;
-    const count = Math.max(1, Math.min(4, state.toneCount));
+    const driverTones = this.getEffectiveDriverTones(state);
+    const count = Math.max(1, Math.min(4, driverTones.length));
+    const driverHz0 = driverTones[0]?.hz ?? state.toneHz[0];
+    const driverHz1 = driverTones[1]?.hz ?? driverHz0 * 0.5;
     const omegas: [number, number, number, number] = [
-      computeWaveSimOmega(state.toneHz[0], plateScale) * gridDispersionScale,
-      computeWaveSimOmega(state.toneHz[1] || 528, plateScale) * gridDispersionScale,
-      computeWaveSimOmega(state.toneHz[2] || 528, plateScale) * gridDispersionScale,
-      computeWaveSimOmega(state.toneHz[3] || 528, plateScale) * gridDispersionScale,
+      computeWaveSimOmega(driverHz0, plateScale) * gridDispersionScale,
+      computeWaveSimOmega(driverTones[1]?.hz ?? 528, plateScale) * gridDispersionScale,
+      computeWaveSimOmega(driverTones[2]?.hz ?? 528, plateScale) * gridDispersionScale,
+      computeWaveSimOmega(driverTones[3]?.hz ?? 528, plateScale) * gridDispersionScale,
     ];
 
     // Smooth continuous physical azimuthal symmetry order from active tone frequencies + Plate Scale (0.5x..6.0x)
     const logSpan = Math.log2(963) - Math.log2(100);
     const freqLog1 = Math.max(
       0,
-      Math.min(1.65, (Math.log2(Math.max(60, state.toneHz[0])) - Math.log2(100)) / logSpan + Math.log2(plateScale) * 0.28)
+      Math.min(1.65, (Math.log2(Math.max(60, driverHz0)) - Math.log2(100)) / logSpan + Math.log2(plateScale) * 0.28)
     );
     const driveSym = Math.max(3.0, Math.min(16.0, 3.0 + freqLog1 * 7.8));
-    const secondaryHz = count > 1 && state.toneAmp[1] > 0.02 ? state.toneHz[1] : state.toneHz[0] * 0.5;
+    const secondaryHz = count > 1 && (driverTones[1]?.amp ?? 0) > 0.02 ? driverHz1 : driverHz0 * 0.5;
     const freqLog2 = Math.max(
       0,
       Math.min(1.55, (Math.log2(Math.max(60, secondaryHz)) - Math.log2(100)) / logSpan + Math.log2(plateScale) * 0.24)
@@ -3162,6 +3462,7 @@ export class HolographicVisualEngine {
     const rawMusic = state.cymaticMusicRipples && state.isPlaying ? state.musicRippleSample : 0.0;
     this.smoothedMusicDrive = this.smoothedMusicDrive * 0.86 + rawMusic * 0.14;
     const musicDrive = this.smoothedMusicDrive * 0.22;
+    const touchStrength = Math.max(0, Math.min(1.5, state.touchForce ?? 0));
 
     gl.useProgram(sim.waveProgram);
     const wu = sim.waveUniforms;
@@ -3174,6 +3475,7 @@ export class HolographicVisualEngine {
     gl.uniform1f(wu.uDriveSym2, driveSym2);
     gl.uniform1f(wu.uC2, WAVE_PDE_C2);
     gl.uniform1i(wu.uClear, 0);
+    gl.uniform2f(wu.uTouchUv, state.touchUvX ?? 0.5, state.touchUvY ?? 0.5);
 
     const TWO_PI = Math.PI * 2;
     for (let s = 0; s < substeps; s++) {
@@ -3182,7 +3484,7 @@ export class HolographicVisualEngine {
       let driveRing2 = 0;
       let ampTotal = 0;
       for (let i = 0; i < count; i++) {
-        const amp = state.toneAmp[i];
+        const amp = driverTones[i]?.amp ?? 0;
         if (amp <= 0.002) continue;
         this.tonePhases[i] = (this.tonePhases[i] + omegas[i]) % TWO_PI;
         const sVal = Math.sin(this.tonePhases[i]);
@@ -3210,6 +3512,8 @@ export class HolographicVisualEngine {
       gl.uniform1f(wu.uDriveCenter, totalCenter);
       gl.uniform1f(wu.uDriveRim, totalRim);
       gl.uniform1f(wu.uDriveRing2, totalRing2);
+      // Inject touch ripple crisply on the first substep of the frame
+      gl.uniform1f(wu.uTouchStrength, s === 0 ? touchStrength : 0.0);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
       sim.waveFbo.readIdx = writeIdx;
     }
@@ -3293,8 +3597,36 @@ export class HolographicVisualEngine {
     });
   }
 
+  public isPaused(): boolean {
+    return this.renderPaused;
+  }
+
+  /**
+   * Pause or resume the GPU render loop (0 fps during Bedside Sleep Blackout for maximum OLED battery savings).
+   */
+  public setPaused(paused: boolean): void {
+    const next = Boolean(paused);
+    if (this.renderPaused === next) return;
+    this.renderPaused = next;
+    if (next) {
+      this.stopLoop();
+      if (this.gl && !this.gl.isContextLost()) {
+        this.gl.bindFramebuffer(this.gl.FRAMEBUFFER, null);
+        this.gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+        this.gl.clearColor(0, 0, 0, 1);
+        this.gl.clear(this.gl.COLOR_BUFFER_BIT);
+      } else if (this.ctx2d) {
+        this.ctx2d.fillStyle = '#000000';
+        this.ctx2d.fillRect(0, 0, this.canvas.width, this.canvas.height);
+      }
+      this.emitDiagnostics(true);
+    } else {
+      this.startLoop();
+    }
+  }
+
   public startLoop(): void {
-    if (this.rafId !== null || document.hidden || this.contextLost) return;
+    if (this.rafId !== null || document.hidden || this.contextLost || this.renderPaused) return;
     this.lastRafMs = performance.now();
     this.rafId = window.requestAnimationFrame(this.frame);
   }
@@ -3306,9 +3638,94 @@ export class HolographicVisualEngine {
     }
   }
 
+  /** Renders a single lazily-compiled visual world into the currently bound framebuffer. */
+  private renderSingleScene(
+    gl: WebGL2RenderingContext,
+    key: ShaderKey | 'dark',
+    state: VisualRenderState,
+    shaderTime: number,
+    effectivePhase: number,
+    effectivePulse: number,
+    sim: WaveSimResources | null,
+    sandRes: SandParticleResources | null,
+    chladniMorph: ChladniMorphSnapshot | null
+  ): void {
+    if (key === 'dark') {
+      gl.clearColor(0.0, 0.0, 0.0, 1.0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      return;
+    }
+    if (key === 'quantum-field') {
+      this.renderQuantumField(state, shaderTime, 1.0);
+      return;
+    }
+    const cached = this.getOrCompileProgram(key);
+    if (!cached) return;
+
+    gl.useProgram(cached.program);
+    gl.bindVertexArray(this.vao);
+
+    const u = cached.uniforms;
+    gl.uniform2f(u.uResolution, this.canvas.width, this.canvas.height);
+    gl.uniform1f(u.uTime, shaderTime);
+    gl.uniform1f(u.uProgress, Math.max(0, Math.min(1, state.progress01)));
+    gl.uniform1f(u.uPhase, effectivePhase);
+    gl.uniform1f(u.uModHz, state.modHz);
+    gl.uniform1f(u.uCarrierHz, state.carrierHz);
+    gl.uniform1f(u.uHue, (((state.hueDeg % 360) + 360) % 360) / 360.0);
+    gl.uniform1f(u.uSat, state.saturation01);
+    gl.uniform1f(u.uVal, state.value01);
+    gl.uniform1f(u.uPulseAmp, effectivePulse);
+    gl.uniform1f(u.uFft, state.fftEnergy);
+    gl.uniform1f(u.uBass, state.bassEnergy);
+    gl.uniform1f(u.uMid, state.midEnergy);
+    gl.uniform1f(u.uTreble, state.trebleEnergy);
+    gl.uniform1f(u.uBreath, Math.max(0, Math.min(1, state.breath01)));
+    gl.uniform1i(u.uBreathActive, state.breathActive ? 1 : 0);
+    gl.uniform1f(u.uSymmetry, Math.max(4, Math.min(12, state.symmetry)));
+    gl.uniform1f(u.uSpeed, flowSpeedToScalar(state.flowSpeed));
+    gl.uniform1i(u.uPalette, paletteToIndex(state.palette));
+    gl.uniform1f(u.uFade, 1.0);
+    gl.uniform1fv(u.uToneHz, state.toneHz);
+    gl.uniform1fv(u.uToneAmp, state.toneAmp);
+    gl.uniform1i(u.uToneCount, Math.max(1, Math.min(4, state.toneCount)));
+    gl.uniform1f(u.uBeatHz, state.modHz);
+    gl.uniform1f(u.uCymaticOverlay, Math.max(0, Math.min(1, state.cymaticOverlay)));
+    gl.uniform1i(u.uCymaticMedium, state.cymaticMedium === 'sand' ? 1 : 0);
+    gl.uniform1i(
+      u.uCymaticGeom,
+      state.cymaticGeometry === 'square' ? 1 : state.cymaticGeometry === 'polar' ? 2 : 0
+    );
+    gl.uniform1i(u.uPlateFinish, state.cymaticPlateFinish === 'copper-gold' ? 1 : 0);
+    gl.uniform1f(u.uCymaticScale, Math.max(0.5, Math.min(6.0, state.cymaticScale || 1.0)));
+    gl.uniform1f(u.uMusicRipple, this.smoothedMusicDrive);
+    if (chladniMorph) {
+      gl.uniform4fv(u.uPrevModes, chladniMorph.prevModes);
+      gl.uniform4fv(u.uNextModes, chladniMorph.nextModes);
+      gl.uniform1f(u.uMorphT, chladniMorph.morphT);
+      gl.uniform1f(u.uMorphAgitation, chladniMorph.morphAgitation);
+      gl.uniform1f(u.uResonanceSharpness, chladniMorph.resonanceSharpness);
+    }
+    gl.uniform1i(u.uSimIsFloat, sim?.isFloat ? 1 : 0);
+    gl.uniform1f(u.uWaveGridSize, sim?.gridSize ?? WAVE_GRID_SIZE);
+
+    if (sim) {
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, sim.waveFbo.textures[sim.waveFbo.readIdx]);
+      gl.uniform1i(u.uWaveTex, 0);
+    }
+
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    // Pass 2: Overlay 32,000 crisp native-resolution powdery grains on top of the Chladni plate
+    if (key === 'cymatic' && sandRes) {
+      this.renderSandParticles(sandRes, state, shaderTime, 1.0);
+    }
+  }
+
   private frame = (nowMs: number): void => {
     this.rafId = null;
-    if (document.hidden || this.contextLost) return;
+    if (document.hidden || this.contextLost || this.renderPaused) return;
 
     const dtMs = nowMs - this.lastRafMs;
     this.lastRafMs = nowMs;
@@ -3339,30 +3756,31 @@ export class HolographicVisualEngine {
       effectivePulse = 0.0;
     }
 
+    const frameDtSec = dtMs > 0 && dtMs < 150 ? dtMs / 1000 : 1 / 60;
     const active = resolveActiveProgram(state, shaderTime);
+    const dissolve = this.dissolveTracker.update(active.key, frameDtSec, active.dissolveSec);
 
     if (this.gl && !this.gl.isContextLost()) {
       const gl = this.gl;
 
-      // Lazily run GPU 2D Wave PDE ONLY for Water Dish, Cymatic Fractal, or Fractal Cymatic Overlay > 0
-      // (Chladni Sand runs on physical Kirchhoff-Love Lorentzian modal synthesis -> zero wave FBO overhead!)
-      const runSandParticles = active.key === 'cymatic' && state.cymaticMedium === 'sand';
+      // Determine whether incoming OR outgoing cross-dissolve scene requires Wave PDE or 32k Chladni Sand
+      const keysActive: Array<ShaderKey | 'dark'> = dissolve.isDissolving
+        ? [dissolve.fromKey, dissolve.toKey]
+        : [dissolve.toKey];
+
+      const runSandParticles =
+        state.cymaticMedium === 'sand' && keysActive.includes('cymatic');
       const needsWaveSim =
-        (active.key === 'cymatic' && !runSandParticles) ||
-        active.key === 'cymatic-fractal' ||
-        (active.key === 'fractal' && state.cymaticOverlay > 0.005);
+        (state.cymaticMedium !== 'sand' && keysActive.includes('cymatic')) ||
+        keysActive.includes('cymatic-fractal') ||
+        (keysActive.includes('fractal') && state.cymaticOverlay > 0.005);
       const sim = needsWaveSim ? this.stepWaveSimulation(state) : null;
 
       let chladniMorph: ChladniMorphSnapshot | null = null;
       if (runSandParticles) {
-        const toneCount = Math.max(1, Math.min(4, state.toneCount));
-        const tones: Array<{ hz: number; amp: number }> = [];
-        for (let i = 0; i < toneCount; i++) {
-          tones.push({ hz: state.toneHz[i], amp: state.toneAmp[i] });
-        }
+        const driverTones = this.getEffectiveDriverTones(state);
         const plateScale = Math.max(0.5, Math.min(6.0, state.cymaticScale || 1.0));
-        const rawModal = computeLorentzianPlateModes(state.cymaticGeometry, tones, plateScale);
-        const frameDtSec = dtMs > 0 && dtMs < 150 ? dtMs / 1000 : 1 / 60;
+        const rawModal = computeLorentzianPlateModes(state.cymaticGeometry, driverTones, plateScale);
         chladniMorph = this.chladniMorpher.update(rawModal, frameDtSec);
       }
       const sandRes =
@@ -3374,77 +3792,112 @@ export class HolographicVisualEngine {
       this.freqSweepAgitation *= 0.90;
       if (this.freqSweepAgitation < 0.005) this.freqSweepAgitation = 0;
 
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+      // Dual-FBO Optical Cross-Dissolve + Lightweight Quarter-Res Velvet Bloom Post-Pass
+      const post = this.ensurePostFx(this.canvas.width, this.canvas.height);
+      const allDark = !dissolve.isDissolving && dissolve.toKey === 'dark';
 
-      if (active.key === 'dark') {
-        gl.clearColor(0.0, 0.0, 0.0, 1.0);
-        gl.clear(gl.COLOR_BUFFER_BIT);
-      } else if (active.key === 'quantum-field') {
-        this.renderQuantumField(state, shaderTime, active.fade);
+      if (allDark || !post) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+        this.renderSingleScene(
+          gl,
+          dissolve.toKey,
+          state,
+          shaderTime,
+          effectivePhase,
+          effectivePulse,
+          sim,
+          sandRes,
+          chladniMorph
+        );
       } else {
-        const cached = this.getOrCompileProgram(active.key);
-        if (cached) {
-          gl.useProgram(cached.program);
-          gl.bindVertexArray(this.vao);
-
-          const u = cached.uniforms;
-          gl.uniform2f(u.uResolution, this.canvas.width, this.canvas.height);
-          gl.uniform1f(u.uTime, shaderTime);
-          gl.uniform1f(u.uProgress, Math.max(0, Math.min(1, state.progress01)));
-          gl.uniform1f(u.uPhase, effectivePhase);
-          gl.uniform1f(u.uModHz, state.modHz);
-          gl.uniform1f(u.uCarrierHz, state.carrierHz);
-          gl.uniform1f(u.uHue, (((state.hueDeg % 360) + 360) % 360) / 360.0);
-          gl.uniform1f(u.uSat, state.saturation01);
-          gl.uniform1f(u.uVal, state.value01);
-          gl.uniform1f(u.uPulseAmp, effectivePulse);
-          gl.uniform1f(u.uFft, state.fftEnergy);
-          gl.uniform1f(u.uBass, state.bassEnergy);
-          gl.uniform1f(u.uMid, state.midEnergy);
-          gl.uniform1f(u.uTreble, state.trebleEnergy);
-          gl.uniform1f(u.uBreath, Math.max(0, Math.min(1, state.breath01)));
-          gl.uniform1i(u.uBreathActive, state.breathActive ? 1 : 0);
-          gl.uniform1f(u.uSymmetry, Math.max(4, Math.min(12, state.symmetry)));
-          gl.uniform1f(u.uSpeed, flowSpeedToScalar(state.flowSpeed));
-          gl.uniform1i(u.uPalette, paletteToIndex(state.palette));
-          gl.uniform1f(u.uFade, active.fade);
-          gl.uniform1fv(u.uToneHz, state.toneHz);
-          gl.uniform1fv(u.uToneAmp, state.toneAmp);
-          gl.uniform1i(u.uToneCount, Math.max(1, Math.min(4, state.toneCount)));
-          gl.uniform1f(u.uBeatHz, state.modHz);
-          gl.uniform1f(u.uCymaticOverlay, Math.max(0, Math.min(1, state.cymaticOverlay)));
-          gl.uniform1i(u.uCymaticMedium, state.cymaticMedium === 'sand' ? 1 : 0);
-          gl.uniform1i(
-            u.uCymaticGeom,
-            state.cymaticGeometry === 'square' ? 1 : state.cymaticGeometry === 'polar' ? 2 : 0
+        // 1. Render incoming scene -> sceneB (and outgoing scene -> sceneA ONLY during cross-dissolve!)
+        gl.viewport(0, 0, post.sceneB.width, post.sceneB.height);
+        if (dissolve.isDissolving) {
+          gl.bindFramebuffer(gl.FRAMEBUFFER, post.sceneA.fbo);
+          this.renderSingleScene(
+            gl,
+            dissolve.fromKey,
+            state,
+            shaderTime,
+            effectivePhase,
+            effectivePulse,
+            sim,
+            sandRes,
+            chladniMorph
           );
-          gl.uniform1i(u.uPlateFinish, state.cymaticPlateFinish === 'copper-gold' ? 1 : 0);
-          gl.uniform1f(u.uCymaticScale, Math.max(0.5, Math.min(6.0, state.cymaticScale || 1.0)));
-          gl.uniform1f(u.uMusicRipple, this.smoothedMusicDrive);
-          if (chladniMorph) {
-            gl.uniform4fv(u.uPrevModes, chladniMorph.prevModes);
-            gl.uniform4fv(u.uNextModes, chladniMorph.nextModes);
-            gl.uniform1f(u.uMorphT, chladniMorph.morphT);
-            gl.uniform1f(u.uMorphAgitation, chladniMorph.morphAgitation);
-            gl.uniform1f(u.uResonanceSharpness, chladniMorph.resonanceSharpness);
-          }
-          gl.uniform1i(u.uSimIsFloat, sim?.isFloat ? 1 : 0);
-          gl.uniform1f(u.uWaveGridSize, sim?.gridSize ?? WAVE_GRID_SIZE);
-
-          if (sim) {
-            gl.activeTexture(gl.TEXTURE0);
-            gl.bindTexture(gl.TEXTURE_2D, sim.waveFbo.textures[sim.waveFbo.readIdx]);
-            gl.uniform1i(u.uWaveTex, 0);
-          }
-
-          gl.drawArrays(gl.TRIANGLES, 0, 3);
-
-          // Pass 2: Overlay 20,000 crisp native-resolution golden-silica grains on top of the Chladni plate
-          if (sandRes) {
-            this.renderSandParticles(sandRes, state, shaderTime, active.fade);
-          }
         }
+        gl.bindFramebuffer(gl.FRAMEBUFFER, post.sceneB.fbo);
+        this.renderSingleScene(
+          gl,
+          dissolve.toKey,
+          state,
+          shaderTime,
+          effectivePhase,
+          effectivePulse,
+          sim,
+          sandRes,
+          chladniMorph
+        );
+
+        // Adaptive Velvet Bloom strength: silky on desktop, gentler on mobile/high-DPR & Copper/Gold plate
+        const isMobileViewport = typeof window !== 'undefined' && window.innerWidth < 768;
+        const isHighDpr = typeof window !== 'undefined' && (window.devicePixelRatio || 1) >= 2;
+        const isCopperPlate =
+          !dissolve.isDissolving &&
+          dissolve.toKey === 'cymatic' &&
+          state.cymaticMedium === 'sand' &&
+          state.cymaticPlateFinish === 'copper-gold';
+        const bloomStrength = isCopperPlate
+          ? 0.08
+          : isMobileViewport || isHighDpr
+            ? 0.14
+            : 0.24;
+
+        // 2. Quarter-res Velvet Bloom Pass A (Highlight extract + horizontal 5-tap Gaussian)
+        gl.disable(gl.BLEND);
+        gl.bindVertexArray(this.vao);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, post.bloomA.fbo);
+        gl.viewport(0, 0, post.bloomA.width, post.bloomA.height);
+        gl.useProgram(post.bloomHProgram);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, post.sceneA.tex);
+        gl.uniform1i(post.bloomHUniforms.uSceneA, 0);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, post.sceneB.tex);
+        gl.uniform1i(post.bloomHUniforms.uSceneB, 1);
+        gl.uniform1f(post.bloomHUniforms.uDissolve, dissolve.blend01);
+        gl.uniform1i(post.bloomHUniforms.uIsDissolving, dissolve.isDissolving ? 1 : 0);
+        gl.uniform2f(post.bloomHUniforms.uTexel, 1.0 / post.bloomA.width, 1.0 / post.bloomA.height);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+        // 3. Quarter-res Velvet Bloom Pass B (Vertical 5-tap Gaussian)
+        gl.bindFramebuffer(gl.FRAMEBUFFER, post.bloomB.fbo);
+        gl.viewport(0, 0, post.bloomB.width, post.bloomB.height);
+        gl.useProgram(post.bloomVProgram);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, post.bloomA.tex);
+        gl.uniform1i(post.bloomVUniforms.uBloomTex, 0);
+        gl.uniform2f(post.bloomVUniforms.uTexel, 1.0 / post.bloomB.width, 1.0 / post.bloomB.height);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+        // 4. Final Optical Cross-Dissolve + Velvet Bloom Composite -> Screen Backbuffer
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+        gl.useProgram(post.compositeProgram);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, post.sceneA.tex);
+        gl.uniform1i(post.compositeUniforms.uSceneA, 0);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, post.sceneB.tex);
+        gl.uniform1i(post.compositeUniforms.uSceneB, 1);
+        gl.activeTexture(gl.TEXTURE2);
+        gl.bindTexture(gl.TEXTURE_2D, post.bloomB.tex);
+        gl.uniform1i(post.compositeUniforms.uBloomTex, 2);
+        gl.uniform1f(post.compositeUniforms.uDissolve, dissolve.blend01);
+        gl.uniform1i(post.compositeUniforms.uIsDissolving, dissolve.isDissolving ? 1 : 0);
+        gl.uniform1f(post.compositeUniforms.uBloomStrength, bloomStrength);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
       }
     } else if (this.ctx2d) {
       this.renderCanvas2DFallback(state, effectivePulse, effectivePhase);
@@ -3488,6 +3941,7 @@ export class HolographicVisualEngine {
       this.disposeWaveSim();
       this.disposeSandParticles();
       this.disposeQuantumField();
+      this.disposePostFx();
       for (const entry of this.programCache.values()) {
         this.gl.deleteProgram(entry.program);
       }

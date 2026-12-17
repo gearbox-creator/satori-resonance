@@ -15,6 +15,7 @@ import {
 import {
   DEFAULT_SESSION_CONFIG,
   getBrainwaveBand,
+  shouldHoldWakeLock,
   withSingleCarrierTone,
   type BreathPacerState,
   type SessionConfig,
@@ -28,6 +29,7 @@ import {
   type SavedStitchAlbumMeta,
 } from './engine/albumStore';
 import {
+  PREBUILT_SESSIONS,
   getAudioLabel,
   sharedAudioEngine,
   type GroundingTelemetry,
@@ -180,8 +182,10 @@ export function App() {
   const playerCardRef = useRef<HTMLElement | null>(null);
   const [playerCardInView, setPlayerCardInView] = useState(true);
 
+  const [sleepBlackout, setSleepBlackout] = useState(false);
+
   const pwa = usePwaLifecycle();
-  useWakeLock(isPlaying || config.visualMode === 'dark');
+  useWakeLock(shouldHoldWakeLock(isPlaying, config.visualMode, sleepBlackout));
 
   const showToast = useCallback((msg: string, ms = 3200) => {
     setToast(msg);
@@ -308,6 +312,7 @@ export function App() {
         setIsPlaying(false);
         setElapsedSec(0);
         setGrounding(INITIAL_GROUNDING);
+        setSleepBlackout(false);
       }
     );
   }, [isPlaying, config, isMuted, elapsedSec]);
@@ -340,6 +345,14 @@ export function App() {
     setElapsedSec(0);
     setActiveMovementIndex(0);
     setGrounding(INITIAL_GROUNDING);
+    setSleepBlackout(false);
+  }, []);
+
+  const handleSetSleepBlackout = useCallback((next: boolean) => {
+    setSleepBlackout(next);
+    if (next) {
+      setConfig((prev) => (prev.sleepFadeEnabled ? prev : { ...prev, sleepFadeEnabled: true }));
+    }
   }, []);
 
   const handleSelectPrebuiltSuite = useCallback(
@@ -411,6 +424,21 @@ export function App() {
     [isPlaying, config, isMuted, elapsedSec]
   );
 
+  const activeSuiteForMedia = PREBUILT_SESSIONS.find((s) => s.id === config.trackId);
+  const suiteTrackCount = activeSuiteForMedia?.tracks?.length ?? 0;
+
+  const handleMediaPrevTrack = useCallback(() => {
+    if (suiteTrackCount <= 1) return;
+    const prevIdx = (activeMovementIndex - 1 + suiteTrackCount) % suiteTrackCount;
+    handleJumpToMovement(prevIdx);
+  }, [suiteTrackCount, activeMovementIndex, handleJumpToMovement]);
+
+  const handleMediaNextTrack = useCallback(() => {
+    if (suiteTrackCount <= 1) return;
+    const nextIdx = (activeMovementIndex + 1) % suiteTrackCount;
+    handleJumpToMovement(nextIdx);
+  }, [suiteTrackCount, activeMovementIndex, handleJumpToMovement]);
+
   useMediaSession({
     title: activeSavedAlbumName && config.trackId === 'local' ? activeSavedAlbumName : config.name,
     carrierHz: config.carrierHz,
@@ -424,6 +452,8 @@ export function App() {
     onPlay: handleStartPlayback,
     onPause: handlePausePlayback,
     onStop: handleStop,
+    onPreviousTrack: suiteTrackCount > 1 ? handleMediaPrevTrack : undefined,
+    onNextTrack: suiteTrackCount > 1 ? handleMediaNextTrack : undefined,
   });
 
   const handleGroundNow = useCallback(() => {
@@ -877,6 +907,8 @@ export function App() {
             visualOverride={visualOverride}
             isFullscreenVisualizer={isFullscreenVisualizer}
             onSetFullscreenVisualizer={setIsFullscreenVisualizer}
+            sleepBlackout={sleepBlackout}
+            onSetSleepBlackout={handleSetSleepBlackout}
           />
         ) : (
           <Suspense

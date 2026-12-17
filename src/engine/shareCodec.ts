@@ -25,6 +25,7 @@ interface CompactRecipeV1 {
   c: number;
   tl?: Array<[number, number, boolean]>;
   vo: VoicingMode;
+  kl?: boolean;
   st: BrainwaveStateId;
   dr: boolean;
   em: EntrainmentMode;
@@ -37,6 +38,8 @@ interface CompactRecipeV1 {
   ss: SpatialOrbitSpeed;
   bp: BreathPacerMode;
   bc: boolean;
+  bh?: boolean;
+  sf?: boolean;
   vol: [number, number, number, number];
   vm: VisualShaderMode;
   sg?: SacredGeometryForm;
@@ -93,6 +96,7 @@ export function encodePresetHash(config: SessionConfig): string {
         }
       : {}),
     vo: config.voicing,
+    ...(config.keyLockHarmonics ? { kl: true } : {}),
     st: config.brainwaveState,
     dr: config.dynamicDrift,
     em: config.entrainmentMode,
@@ -112,6 +116,8 @@ export function encodePresetHash(config: SessionConfig): string {
     ss: config.spatialOrbitSpeed,
     bp: config.breathPacer,
     bc: config.breathPhaseChime,
+    ...(config.breathHaptics ? { bh: true } : {}),
+    ...(config.sleepFadeEnabled ? { sf: true } : {}),
     vol: [
       Number(config.carrierVolume.toFixed(2)),
       Number(config.entrainmentVolume.toFixed(2)),
@@ -181,6 +187,7 @@ export function decodePresetHash(hash: string): SessionConfig | null {
       carrierHz: toneLayers[0]?.hz ?? primaryHz,
       toneLayers,
       voicing: raw.vo ?? DEFAULT_SESSION_CONFIG.voicing,
+      keyLockHarmonics: Boolean(raw.kl),
       brainwaveState: raw.st ?? DEFAULT_SESSION_CONFIG.brainwaveState,
       dynamicDrift: typeof raw.dr === 'boolean' ? raw.dr : true,
       entrainmentMode: raw.em ?? DEFAULT_SESSION_CONFIG.entrainmentMode,
@@ -200,6 +207,8 @@ export function decodePresetHash(hash: string): SessionConfig | null {
       spatialOrbitSpeed: raw.ss ?? 'gentle',
       breathPacer: raw.bp ?? 'off',
       breathPhaseChime: Boolean(raw.bc),
+      breathHaptics: Boolean(raw.bh),
+      sleepFadeEnabled: Boolean(raw.sf),
       carrierVolume: Math.max(0, Math.min(1, vol[0])),
       entrainmentVolume: Math.max(0, Math.min(1, vol[1])),
       ambientVolume: Math.max(0, Math.min(1, vol[2])),

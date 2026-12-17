@@ -8,6 +8,7 @@ import {
   EyeOff,
   Maximize2,
   Minimize2,
+  Moon,
   Music,
   Orbit,
   Pause,
@@ -36,7 +37,7 @@ import {
   type VisualShaderMode,
 } from '../data/presets';
 import { sharedAudioEngine, type GroundingTelemetry } from '../engine/audioEngine';
-import { computeLorentzianPlateModes } from '../engine/cymatics';
+import { computeLorentzianPlateModes, mapCanvasPointerToPlate } from '../engine/cymatics';
 import {
   HolographicVisualEngine,
   SAFE_PULSE_THRESHOLD,
@@ -85,6 +86,8 @@ interface VisualizerCanvasProps {
   onGroundNow: () => void;
   isFullscreen?: boolean;
   onSetFullscreen?: (next: boolean) => void;
+  sleepBlackout?: boolean;
+  onSetSleepBlackout?: (next: boolean) => void;
 }
 
 const SACRED_FORMS: Array<{ id: SacredGeometryForm; label: string; shortLabel: string }> = [
@@ -203,9 +206,13 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
   onGroundNow,
   isFullscreen = false,
   onSetFullscreen,
+  sleepBlackout = false,
+  onSetSleepBlackout,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const engineRef = useRef<HolographicVisualEngine | null>(null);
+  const [blackoutHintVisible, setBlackoutHintVisible] = useState(false);
   const [scatterSandNonce, setScatterSandNonce] = useState(0);
   const [liveAutoScale, setLiveAutoScale] = useState<number | null>(null);
   const autoScaleRef = useRef({
@@ -228,6 +235,22 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
     autoOrbit: true,
     lastFrameMs: typeof performance !== 'undefined' ? performance.now() : 0,
     lastTapMs: 0,
+  });
+  const touchPlateRef = useRef({
+    active: false,
+    pointerId: -1,
+    downX: 0,
+    downY: 0,
+    downMs: 0,
+    maxTravelPx: 0,
+    uvX: 0.5,
+    uvY: 0.5,
+    plateX: 0,
+    plateY: 0,
+    velX: 0,
+    velY: 0,
+    force: 0,
+    insidePlate: false,
   });
   const latestPropsRef = useRef({
     config,
@@ -392,6 +415,19 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
           as.currentScale = manualScale;
         }
 
+        const tp = touchPlateRef.current;
+        const touchForceOut = tp.force;
+        const touchVelXOut = tp.velX;
+        const touchVelYOut = tp.velY;
+        if (!tp.active) {
+          tp.force *= 0.84;
+          if (tp.force < 0.004) tp.force = 0;
+        } else {
+          tp.force = Math.max(0.75, tp.force * 0.94);
+        }
+        tp.velX *= 0.72;
+        tp.velY *= 0.72;
+
         return {
           mode: cfg.visualMode,
           sacredForm: cfg.sacredGeometryForm,
@@ -401,6 +437,17 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
           cymaticScale: effectiveCymaticScale,
           cymaticMusicRipples: cfg.cymaticMusicRipples !== false,
           musicRippleSample: telemetry.musicRippleSample,
+          trackedMusicHz: telemetry.trackedMusicHz,
+          trackedMusicConfidence: telemetry.trackedMusicConfidence,
+          musicEnergy: telemetry.musicEnergy,
+          carrierAudible: telemetry.carrierAudible,
+          touchUvX: tp.uvX,
+          touchUvY: tp.uvY,
+          touchPlateX: tp.plateX,
+          touchPlateY: tp.plateY,
+          touchVelX: touchVelXOut,
+          touchVelY: touchVelYOut,
+          touchForce: touchForceOut,
           scatterSandNonce: scatterNonce,
           quantumOrbitYaw: orb.yaw,
           quantumOrbitPitch: orb.pitch,
@@ -437,13 +484,39 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
       setDiag
     );
 
-    engine.startLoop();
+    engineRef.current = engine;
+    engine.setPaused(Boolean(sleepBlackout));
+    if (!sleepBlackout) {
+      engine.startLoop();
+    }
     return () => {
       canvas.removeEventListener('webglcontextlost', onContextLost);
       canvas.removeEventListener('webglcontextrestored', onContextRestored);
+      engineRef.current = null;
       engine.dispose();
     };
   }, []);
+
+  // Pause GPU loop to true 0 fps during Bedside Sleep Blackout & show 3-second fading wake hint
+  useEffect(() => {
+    engineRef.current?.setPaused(Boolean(sleepBlackout));
+    if (!sleepBlackout) {
+      setBlackoutHintVisible(false);
+      return;
+    }
+    setBlackoutHintVisible(true);
+    const timer = window.setTimeout(() => setBlackoutHintVisible(false), 3000);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onSetSleepBlackout?.(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [sleepBlackout, onSetSleepBlackout]);
 
   const clearFsTimers = useCallback(() => {
     if (cursorTimerRef.current !== null) {
@@ -521,28 +594,61 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
 
   const isQuantumActive =
     config.visualMode === 'cymatic' && (config.cymaticMedium ?? 'water') === 'quantum';
+  const isTouchPlateActive =
+    config.visualMode === 'cymatic' && (config.cymaticMedium ?? 'water') !== 'quantum';
 
   const handleQuantumPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!isQuantumActive) return;
-    const orb = quantumOrbitRef.current;
-    const now = performance.now();
-    // Double-tap on touch smoothly returns to gentle auto-orbit
-    if (e.pointerType === 'touch' && now - orb.lastTapMs < 320) {
-      orb.autoOrbit = true;
+    if (isQuantumActive) {
+      const orb = quantumOrbitRef.current;
+      const now = performance.now();
+      // Double-tap on touch smoothly returns to gentle auto-orbit
+      if (e.pointerType === 'touch' && now - orb.lastTapMs < 320) {
+        orb.autoOrbit = true;
+        orb.velYaw = 0;
+        orb.velPitch = 0;
+        orb.dragging = false;
+        orb.lastTapMs = 0;
+        return;
+      }
+      orb.lastTapMs = now;
+      orb.dragging = true;
+      orb.autoOrbit = false;
+      orb.pointerId = e.pointerId;
+      orb.lastX = e.clientX;
+      orb.lastY = e.clientY;
       orb.velYaw = 0;
       orb.velPitch = 0;
-      orb.dragging = false;
-      orb.lastTapMs = 0;
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore if capture unsupported
+      }
       return;
     }
-    orb.lastTapMs = now;
-    orb.dragging = true;
-    orb.autoOrbit = false;
-    orb.pointerId = e.pointerId;
-    orb.lastX = e.clientX;
-    orb.lastY = e.clientY;
-    orb.velYaw = 0;
-    orb.velPitch = 0;
+
+    if (!isTouchPlateActive) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const coords = mapCanvasPointerToPlate(
+      e.clientX,
+      e.clientY,
+      rect,
+      config.cymaticGeometry ?? 'circle'
+    );
+    const tp = touchPlateRef.current;
+    tp.active = true;
+    tp.pointerId = e.pointerId;
+    tp.downX = e.clientX;
+    tp.downY = e.clientY;
+    tp.downMs = performance.now();
+    tp.maxTravelPx = 0;
+    tp.uvX = coords.uvX;
+    tp.uvY = coords.uvY;
+    tp.plateX = coords.plateX;
+    tp.plateY = coords.plateY;
+    tp.velX = 0;
+    tp.velY = 0;
+    tp.insidePlate = coords.insidePlate;
+    tp.force = coords.insidePlate ? 1.0 : 0;
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {
@@ -551,30 +657,78 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
   };
 
   const handleQuantumPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!isQuantumActive) return;
-    const orb = quantumOrbitRef.current;
-    if (!orb.dragging || orb.pointerId !== e.pointerId) return;
-    const dx = e.clientX - orb.lastX;
-    const dy = e.clientY - orb.lastY;
-    orb.lastX = e.clientX;
-    orb.lastY = e.clientY;
-    orb.yaw += dx * 0.0075;
-    orb.pitch = Math.max(-1.25, Math.min(1.25, orb.pitch + dy * 0.0065));
-    orb.velYaw = dx * 0.0042;
-    orb.velPitch = dy * 0.0036;
+    if (isQuantumActive) {
+      const orb = quantumOrbitRef.current;
+      if (!orb.dragging || orb.pointerId !== e.pointerId) return;
+      const dx = e.clientX - orb.lastX;
+      const dy = e.clientY - orb.lastY;
+      orb.lastX = e.clientX;
+      orb.lastY = e.clientY;
+      orb.yaw += dx * 0.0075;
+      orb.pitch = Math.max(-1.25, Math.min(1.25, orb.pitch + dy * 0.0065));
+      orb.velYaw = dx * 0.0042;
+      orb.velPitch = dy * 0.0036;
+      return;
+    }
+
+    if (!isTouchPlateActive) return;
+    const tp = touchPlateRef.current;
+    if (!tp.active || tp.pointerId !== e.pointerId) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const coords = mapCanvasPointerToPlate(
+      e.clientX,
+      e.clientY,
+      rect,
+      config.cymaticGeometry ?? 'circle'
+    );
+    const travel = Math.hypot(e.clientX - tp.downX, e.clientY - tp.downY);
+    if (travel > tp.maxTravelPx) tp.maxTravelPx = travel;
+
+    const dvx = coords.plateX - tp.plateX;
+    const dvy = coords.plateY - tp.plateY;
+    tp.uvX = coords.uvX;
+    tp.uvY = coords.uvY;
+    tp.plateX = coords.plateX;
+    tp.plateY = coords.plateY;
+    tp.velX = Math.max(-0.12, Math.min(0.12, dvx * 2.2));
+    tp.velY = Math.max(-0.12, Math.min(0.12, dvy * 2.2));
+    tp.insidePlate = coords.insidePlate;
+    tp.force = coords.insidePlate ? 1.05 : 0;
   };
 
   const handleQuantumPointerEnd = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const orb = quantumOrbitRef.current;
-    if (!orb.dragging || orb.pointerId !== e.pointerId) return;
-    orb.dragging = false;
-    orb.pointerId = -1;
-    try {
-      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-        e.currentTarget.releasePointerCapture(e.pointerId);
+    if (orb.dragging && orb.pointerId === e.pointerId) {
+      orb.dragging = false;
+      orb.pointerId = -1;
+      try {
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // ignore
       }
-    } catch {
-      // ignore
+      return;
+    }
+
+    const tp = touchPlateRef.current;
+    if (tp.active && tp.pointerId === e.pointerId) {
+      const elapsedMs = performance.now() - tp.downMs;
+      const isCleanTap = tp.maxTravelPx < 10 && elapsedMs < 280 && tp.insidePlate;
+      tp.active = false;
+      tp.pointerId = -1;
+      if (isCleanTap && isTouchPlateActive) {
+        // Crisp concentric tap pulse + delicate key-matched Tibetan singing bowl ping
+        tp.force = 1.25;
+        sharedAudioEngine.triggerInteractiveBowlTap(config, tp.plateX * 2.1);
+      }
+      try {
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // ignore
+      }
     }
   };
 
@@ -616,7 +770,9 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
           className={`block h-full w-full ${
             isQuantumActive && (!isFullscreen || !fsCursorHidden)
               ? 'touch-none cursor-grab active:cursor-grabbing'
-              : ''
+              : isTouchPlateActive && (!isFullscreen || !fsCursorHidden)
+                ? 'touch-none cursor-pointer'
+                : ''
           }`}
         />
 
@@ -639,13 +795,59 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
             </div>
           )}
 
-        {/* Dark / Audio-Only label (only shown outside fullscreen or when pill wakes) */}
-        {config.visualMode === 'dark' && (!isFullscreen || fsPillVisible) && (
-          <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center text-center">
-            <EyeOff className="mb-2 h-6 w-6 text-slate-600" />
+        {/* Dark / Audio-Only label + 1-tap Bedside Sleep Blackout pill */}
+        {config.visualMode === 'dark' && !sleepBlackout && (!isFullscreen || fsPillVisible) && (
+          <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3 text-center">
+            <EyeOff className="h-6 w-6 text-slate-600" />
             <p className="text-xs tracking-widest text-slate-500 uppercase">
-              Dark Audio-Only · Screen Wake Lock Active
+              Dark Audio-Only · {isPlaying ? 'Screen Wake Lock Active' : 'Ready'}
             </p>
+            {onSetSleepBlackout && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onSetSleepBlackout(true);
+                }}
+                className="pointer-events-auto inline-flex min-h-[36px] items-center gap-1.5 rounded-full border border-indigo-400/35 bg-indigo-950/50 px-3.5 py-1.5 text-xs font-medium text-indigo-200 transition hover:border-indigo-300/60 hover:bg-indigo-900/60"
+                title="Pure #000000 OLED blackout at 0 fps + 3-minute exponential audio sleep fade"
+              >
+                <Moon className="h-3.5 w-3.5" />
+                Sleep Blackout
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* True Pure #000000 OLED Bedside Sleep Blackout Overlay (0 fps GPU pause, tap anywhere to wake) */}
+        {sleepBlackout && (
+          <div
+            role="button"
+            tabIndex={0}
+            aria-label="Sleep Blackout active. Tap anywhere to wake."
+            onClick={(e) => {
+              e.stopPropagation();
+              onSetSleepBlackout?.(false);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ' || e.key === 'Escape') {
+                e.preventDefault();
+                onSetSleepBlackout?.(false);
+              }
+            }}
+            className="fixed inset-0 z-[100] flex cursor-none flex-col items-center justify-center bg-[#000000] select-none"
+          >
+            <div
+              className={`flex flex-col items-center gap-2 px-6 text-center transition-opacity duration-1000 ${
+                blackoutHintVisible ? 'opacity-75' : 'opacity-0'
+              }`}
+            >
+              <Moon className="h-5 w-5 text-slate-500" />
+              <p className="text-xs font-medium tracking-widest text-slate-400 uppercase">
+                Sleep Blackout · 0 fps OLED · 3-min Audio Sleep Fade
+              </p>
+              <p className="text-[11px] text-slate-500">Tap anywhere to wake</p>
+            </div>
           </div>
         )}
 
@@ -744,6 +946,21 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
                 >
                   <Wind className="h-3.5 w-3.5" />
                   Breath Cue
+                </button>
+              )}
+
+              {onSetSleepBlackout && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onSetSleepBlackout(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-indigo-400/40 bg-indigo-500/15 px-3 py-1.5 font-medium text-indigo-200 transition hover:bg-indigo-500/25"
+                  title="Pure #000000 OLED blackout at 0 fps + 3-minute exponential audio sleep fade"
+                >
+                  <Moon className="h-3.5 w-3.5" />
+                  Sleep Blackout
                 </button>
               )}
 

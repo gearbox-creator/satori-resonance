@@ -34,6 +34,8 @@
 import {
   type BrainwaveStateId,
   type EntrainmentCurve,
+  type SessionConfig,
+  evaluateAutoLightJourney,
   evaluateEntrainmentHz,
   getBrainwaveBand,
 } from '../data/presets';
@@ -688,5 +690,169 @@ export function autoGenerateLightJourney(opts: AutoJourneyOptions): LaxSession {
     mp3Reserved0: 0,
     mp3DurationDs: hasMp3 ? cursor : 0,
     mp3SampleRate: hasMp3 ? (opts.mp3SampleRate ?? LAX_DEFAULT_MP3_SAMPLE_RATE) : 0,
+  };
+}
+
+export interface BakeLiveSessionOptions {
+  durationSec?: number;
+  mp3Filename?: string;
+  rmsEnvelope?: number[];
+  includeWhiteClimax?: boolean;
+}
+
+/**
+ * Compiles a live Satori Resonance Meditation Player `SessionConfig` (1–4 tone stack,
+ * 3-layer soundscape/bed, entrainment curve, and Auto Light Journey hue arc) directly into a
+ * verified v0.42 `.lax` session ready to pair with its offline-rendered 44.1 kHz `.mp3`.
+ */
+export function bakeLiveSessionToLax(
+  config: SessionConfig,
+  options: BakeLiveSessionOptions = {}
+): LaxSession {
+  const durationSec = Math.max(5, Math.round(options.durationSec ?? config.durationSec));
+  const safeMp3 = sanitizeLaxmanFilename(
+    options.mp3Filename || `${config.name || 'Satori_Session'}.mp3`,
+    '.mp3'
+  );
+  const band = getBrainwaveBand(config.brainwaveState);
+  const base = autoGenerateLightJourney({
+    title: config.name || 'Satori Session',
+    durationSec,
+    baseHue: config.baseHue,
+    curve: config.entrainmentCurve,
+    brainwaveState: config.brainwaveState,
+    dynamicDrift: config.dynamicDrift,
+    rmsEnvelope: options.rmsEnvelope,
+    fadeToBlack: band.fadeToBlackOnSleep || config.sleepFadeEnabled,
+    mp3Filename: safeMp3,
+    mp3SampleRate: LAX_DEFAULT_MP3_SAMPLE_RATE,
+    includeWhiteClimax: options.includeWhiteClimax,
+  });
+
+  if (!config.autoLightJourney || base.segments.length === 0) {
+    return base;
+  }
+
+  const totalDs = Math.max(1, base.totalDurationDs);
+  const segCount = base.segments.length;
+  const mappedSegments: LaxSegment[] = base.segments.map((seg, idx) => {
+    // Preserve intentional White Climax segment if requested
+    if (seg.saturation === 0 && seg.value === 255) {
+      return seg;
+    }
+    const midDs = seg.startDs + seg.durationDs * 0.5;
+    const progress01 = Math.max(0, Math.min(1, midDs / totalDs));
+    const journey = evaluateAutoLightJourney(config.entrainmentCurve, progress01, {
+      brainwaveState: config.brainwaveState,
+      timeSec: midDs / 10,
+    });
+    const isSleepEnd =
+      (band.fadeToBlackOnSleep || config.sleepFadeEnabled) && idx === segCount - 1;
+    const baseLgtPct = u8ToPct(seg.lightIntensityRaw);
+    const scaledLgtPct = isSleepEnd
+      ? 0
+      : Math.max(10, Math.min(100, Math.round(baseLgtPct * (0.72 + 0.28 * journey.luminance01))));
+    const satU8 = Math.max(120, Math.min(255, Math.round(journey.saturation01 * 255)));
+
+    return {
+      ...seg,
+      hue: ((Math.round(journey.hueDeg) % 360) + 360) % 360,
+      saturation: satU8,
+      lightIntensityRaw: pctToU8(scaledLgtPct),
+      audioPulse: 0,
+    };
+  });
+
+  return normalizeSessionTimeline({
+    ...base,
+    mp3Filename: safeMp3,
+    segments: mappedSegments,
+    mp3Reserved0: 0,
+    mp3DurationDs: base.totalDurationDs,
+    mp3SampleRate: LAX_DEFAULT_MP3_SAMPLE_RATE,
+  });
+}
+
+export interface GoggleSimFrame {
+  segmentIndex: number;
+  hueDeg: number;
+  saturation01: number;
+  intensity01: number;
+  contrast01: number;
+  strobeHz: number;
+  /** Instantaneous optical diffuser brightness in [0..1] after strobe modulation. */
+  brightness01: number;
+  hexColor: string;
+}
+
+/**
+ * Evaluates a single optical frame of a `.lax` light timeline for the Closed-Eye Ganzfeld
+ * LED Diffuser Simulator, accurately applying HSV segment crossfading & strobe contrast.
+ */
+export function evaluateLaxGoggleFrame(
+  session: LaxSession,
+  timeSec: number,
+  softDiffuser = true
+): GoggleSimFrame {
+  const segs = session.segments;
+  if (segs.length === 0) {
+    return {
+      segmentIndex: 0,
+      hueDeg: 0,
+      saturation01: 0,
+      intensity01: 0,
+      contrast01: 0,
+      strobeHz: 0,
+      brightness01: 0,
+      hexColor: '#000000',
+    };
+  }
+
+  const totalSec = Math.max(0.1, session.totalDurationDs / 10);
+  const clampedSec = Math.max(0, Math.min(totalSec, timeSec));
+  const ds = clampedSec * 10;
+
+  let idx = segs.length - 1;
+  for (let i = 0; i < segs.length; i++) {
+    const s = segs[i];
+    if (ds >= s.startDs && ds < s.startDs + s.durationDs) {
+      idx = i;
+      break;
+    }
+  }
+
+  const cur = segs[idx];
+  const next = segs[Math.min(segs.length - 1, idx + 1)];
+  const localU = Math.max(0, Math.min(1, (ds - cur.startDs) / Math.max(1, cur.durationDs)));
+
+  let hue = cur.hue;
+  let sat = cur.saturation / 255;
+  let intensity = u8ToPct(cur.lightIntensityRaw) / 100;
+  let contrast = u8ToPct(cur.lightContrastRaw) / 100;
+  let strobeHz = deciHzToHz(cur.freqDeciHz);
+
+  if (cur.crossfade && idx < segs.length - 1) {
+    const dh = ((next.hue - cur.hue + 540) % 360) - 180;
+    hue = ((cur.hue + dh * localU) % 360 + 360) % 360;
+    sat = sat + (next.saturation / 255 - sat) * localU;
+    intensity = intensity + (u8ToPct(next.lightIntensityRaw) / 100 - intensity) * localU;
+    contrast = contrast + (u8ToPct(next.lightContrastRaw) / 100 - contrast) * localU;
+    strobeHz = strobeHz + (deciHzToHz(next.freqDeciHz) - strobeHz) * localU;
+  }
+
+  // Photosensitivity-safe soft closed-eyelid diffuser caps peak contrast depth cleanly
+  const safeDepth = softDiffuser ? Math.min(0.32, contrast * 0.42) : Math.min(0.85, contrast);
+  const wave = 0.5 + 0.5 * Math.sin(clampedSec * Math.PI * 2 * Math.max(0.1, strobeHz));
+  const brightness01 = Math.max(0, Math.min(1, intensity * (1 - safeDepth + safeDepth * wave)));
+
+  return {
+    segmentIndex: idx,
+    hueDeg: hue,
+    saturation01: Math.max(0, Math.min(1, sat)),
+    intensity01: Math.max(0, Math.min(1, intensity)),
+    contrast01: Math.max(0, Math.min(1, contrast)),
+    strobeHz: Number(strobeHz.toFixed(1)),
+    brightness01,
+    hexColor: hsvToHex(Math.round(hue), Math.round(sat * 255), Math.round(Math.max(0.15, brightness01) * 255)),
   };
 }

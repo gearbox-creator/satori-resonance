@@ -1,6 +1,11 @@
 import {
   SCHUMANN_AUDIBLE_CARRIER_HZ,
+  SLEEP_FADE_WINDOW_SEC,
+  computeKeyLockAlignment,
+  computeSleepFadeGain,
+  getBreathHapticPattern,
   getEffectiveToneLayers,
+  supportsHapticVibration,
   type BreathPacerState,
   type BrainwaveStateId,
   type EntrainmentCurve,
@@ -15,7 +20,7 @@ import {
   evaluateEntrainmentHz,
 } from '../data/presets';
 import tracksManifest from '../data/tracks.json';
-import { computeToneLayerNormalization } from './cymatics';
+import { computeToneLayerNormalization, estimateParabolicPitchHz } from './cymatics';
 import {
   type EncodedMp3Result,
   encodeAudioBufferToMp3,
@@ -114,6 +119,10 @@ export interface PlaybackTelemetry {
   streamPaused: boolean;
   ambientRms: number;
   musicRippleSample: number;
+  trackedMusicHz: number;
+  trackedMusicConfidence: number;
+  musicEnergy: number;
+  carrierAudible: boolean;
   activeTones: Array<{ hz: number; amp: number }>;
 }
 
@@ -1452,6 +1461,28 @@ interface VoiceRig {
   outputGain: GainNode;
 }
 
+let cachedAnalogWarmthCurve: Float32Array<ArrayBuffer> | null = null;
+
+function getAnalogWarmthCurve(): Float32Array<ArrayBuffer> {
+  if (cachedAnalogWarmthCurve) return cachedAnalogWarmthCurve;
+  const n = 513;
+  const curve = new Float32Array(new ArrayBuffer(n * 4));
+  for (let i = 0; i < n; i++) {
+    const x = (i / (n - 1)) * 2 - 1;
+    // Gentle even-harmonic tube/tape warmth (soft 2nd harmonic sheen + subtle cubic cushion)
+    curve[i] = Math.max(-1, Math.min(1, (x + 0.085 * x * x - 0.04 * x * x * x) / 1.085));
+  }
+  cachedAnalogWarmthCurve = curve;
+  return curve;
+}
+
+export function resolveEffectiveCarrierHz(rawHz: number, config: Pick<SessionConfig, 'trackId' | 'keyLockHarmonics'>): number {
+  const audible = rawHz < 20 ? SCHUMANN_AUDIBLE_CARRIER_HZ : rawHz;
+  if (!config.keyLockHarmonics) return audible;
+  const suite = PREBUILT_SESSIONS.find((s) => s.id === config.trackId);
+  return computeKeyLockAlignment(audible, suite?.musicalKey ?? null).alignedHz;
+}
+
 function buildResonantVoice(
   ctx: BaseAudioContext,
   baseHz: number,
@@ -1459,22 +1490,35 @@ function buildResonantVoice(
   destination: AudioNode,
   startTime: number,
   pan = 0,
-  reverbSend?: AudioNode
+  reverbSend?: AudioNode,
+  keyLock = false
 ): VoiceRig {
   const outputGain = ctx.createGain();
   outputGain.gain.setValueAtTime(1.0, startTime);
 
   let tailNode: AudioNode = outputGain;
 
-  if (voicing !== 'pure') {
+  if (keyLock && typeof ctx.createWaveShaper === 'function') {
+    const warmth = ctx.createWaveShaper();
+    warmth.curve = getAnalogWarmthCurve();
+    warmth.oversample = '2x';
+    tailNode.connect(warmth);
+    tailNode = warmth;
+  }
+
+  if (voicing !== 'pure' || keyLock) {
     const filter = ctx.createBiquadFilter();
     filter.type = 'lowpass';
     filter.frequency.setValueAtTime(
-      voicing === 'harmonic' ? Math.max(900, baseHz * 3.2) : Math.max(650, baseHz * 2.2),
+      voicing === 'harmonic'
+        ? Math.max(900, baseHz * 3.2)
+        : voicing === 'sub-octave'
+          ? Math.max(650, baseHz * 2.2)
+          : Math.max(1200, baseHz * 3.8),
       startTime
     );
     filter.Q.setValueAtTime(0.65, startTime);
-    outputGain.connect(filter);
+    tailNode.connect(filter);
     tailNode = filter;
   }
 
@@ -1487,7 +1531,7 @@ function buildResonantVoice(
     tailNode.connect(destination);
     if (reverbSend) {
       const sendGain = ctx.createGain();
-      sendGain.gain.setValueAtTime(0.22, startTime);
+      sendGain.gain.setValueAtTime(keyLock ? 0.28 : 0.22, startTime);
       tailNode.connect(sendGain);
       sendGain.connect(reverbSend);
     }
@@ -1508,6 +1552,15 @@ function buildResonantVoice(
             { ratio: 0.5, gain: 0.34, detuneHz: 0 },
             { ratio: 2.0, gain: 0.08, detuneHz: 0.1 },
           ];
+
+  if (keyLock) {
+    // Ultra-slow ±0.08 Hz organic analog drift + consonant just-intonation Perfect 5th (3:2) & Sub-Octave warmth
+    partials.push({ ratio: 1.0, gain: 0.11, detuneHz: pan < 0 ? -0.08 : 0.08 });
+    partials.push({ ratio: 1.5, gain: 0.065, detuneHz: 0.08 });
+    if (voicing !== 'sub-octave' && baseHz >= 110) {
+      partials.push({ ratio: 0.5, gain: 0.095, detuneHz: -0.08 });
+    }
+  }
 
   const oscillators: OscillatorNode[] = [];
   const ratios: number[] = [];
@@ -1537,8 +1590,14 @@ export class ResonantAudioEngine {
   private ctx: AudioContext | null = null;
   private analyser: AnalyserNode | null = null;
   private freqBins: Uint8Array<ArrayBuffer> = new Uint8Array(new ArrayBuffer(128));
-  private timeBins: Uint8Array<ArrayBuffer> = new Uint8Array(new ArrayBuffer(256));
+  private timeBins: Uint8Array<ArrayBuffer> = new Uint8Array(new ArrayBuffer(1024));
+  private ambientFreqBins: Uint8Array<ArrayBuffer> = new Uint8Array(new ArrayBuffer(512));
   private ambientAnalyser: AnalyserNode | null = null;
+  private trackedMusicHz = 0;
+  private trackedMusicConfidence = 0;
+  private trackedMusicEnergy = 0;
+  private tapFxBus: MasterAmbienceBus | null = null;
+  private lastBowlTapMs = 0;
   private errorHandler: ((msg: string) => void) | null = null;
   private startSeq = 0;
 
@@ -2525,7 +2584,7 @@ export class ResonantAudioEngine {
     const nextVoices: typeof this.toneLayerVoices = [];
     for (let i = 0; i < layers.length; i++) {
       const layer = layers[i];
-      const audibleHz = layer.hz < 20 ? SCHUMANN_AUDIBLE_CARRIER_HZ : layer.hz;
+      const audibleHz = resolveEffectiveCarrierHz(layer.hz, config);
       const targetGain = Math.max(0.0001, norm.effectiveLevels[i] ?? 0);
       const existing = remaining.find((e) => e.id === layer.id);
 
@@ -2543,7 +2602,16 @@ export class ResonantAudioEngine {
 
         // Subtle stereo spread across multi-tone chords (0 for single tone, subtle ±0.22 for stacked chords)
         const pan = layers.length <= 1 ? 0 : (i / Math.max(1, layers.length - 1) - 0.5) * 0.44;
-        const voice = buildResonantVoice(ctx, audibleHz, config.voicing, layerGain, now, pan, this.fxBus.wetSend);
+        const voice = buildResonantVoice(
+          ctx,
+          audibleHz,
+          config.voicing,
+          layerGain,
+          now,
+          pan,
+          this.fxBus.wetSend,
+          Boolean(config.keyLockHarmonics)
+        );
 
         let overtoneTap: GainNode | undefined;
         if (this.orbitInputNode) {
@@ -2766,8 +2834,8 @@ export class ResonantAudioEngine {
     const ambientGain = ctx.createGain();
     ambientGain.gain.setValueAtTime(config.ambientVolume * 0.8, now);
     const ambientAnalyser = ctx.createAnalyser();
-    ambientAnalyser.fftSize = 256;
-    ambientAnalyser.smoothingTimeConstant = 0.75;
+    ambientAnalyser.fftSize = 1024;
+    ambientAnalyser.smoothingTimeConstant = 0.72;
     ambientGain.connect(ambientAnalyser);
     ambientAnalyser.connect(fxBus.dryInput);
     this.ambientGain = ambientGain;
@@ -2775,7 +2843,7 @@ export class ResonantAudioEngine {
 
     const effectiveTones = getEffectiveToneLayers(config);
     const primaryToneHz = effectiveTones[0]?.hz ?? config.carrierHz;
-    const audibleCarrierHz = primaryToneHz < 20 ? SCHUMANN_AUDIBLE_CARRIER_HZ : primaryToneHz;
+    const audibleCarrierHz = resolveEffectiveCarrierHz(primaryToneHz, config);
 
     if (config.entrainmentMode === 'binaural') {
       const half = this.currentModHz * 0.5;
@@ -2950,15 +3018,25 @@ export class ResonantAudioEngine {
         brainwaveState: this.activeConfig.brainwaveState,
       });
 
-      if (dur - elapsed <= 3.0 && this.masterGain) {
-        const fadeFactor = Math.max(0.0001, (dur - elapsed) / 3.0);
+      const remainingSec = dur - elapsed;
+      if (this.activeConfig.sleepFadeEnabled && this.masterGain) {
+        const fadeWin = Math.min(SLEEP_FADE_WINDOW_SEC, dur * 0.5);
+        if (remainingSec <= fadeWin) {
+          const sleepGain = computeSleepFadeGain(remainingSec, fadeWin);
+          this.masterGain.gain.setTargetAtTime(
+            Math.max(0.0001, this.activeConfig.masterVolume * 0.72 * sleepGain),
+            now,
+            0.12
+          );
+        }
+      } else if (remainingSec <= 3.0 && this.masterGain) {
+        const fadeFactor = Math.max(0.0001, remainingSec / 3.0);
         this.masterGain.gain.setTargetAtTime(this.activeConfig.masterVolume * 0.72 * fadeFactor, now, 0.08);
       }
     }
 
     this.currentModHz = modHz;
-    const audibleCarrierHz =
-      this.activeConfig.carrierHz < 20 ? SCHUMANN_AUDIBLE_CARRIER_HZ : this.activeConfig.carrierHz;
+    const audibleCarrierHz = resolveEffectiveCarrierHz(this.activeConfig.carrierHz, this.activeConfig);
     const half = modHz * 0.5;
 
     if (this.activeConfig.entrainmentMode === 'binaural' || this.activeConfig.entrainmentMode === 'monaural') {
@@ -3006,33 +3084,40 @@ export class ResonantAudioEngine {
       }
     }
 
-    // Soft Breath Phase Chime (when enabled & breath pacer active)
+    // Breath Pacer Transitions: Soft Phase Chime + Eyes-Closed Haptic Cues (Android/mobile)
     if (
       this.activeConfig.breathPacer !== 'off' &&
-      this.activeConfig.breathPhaseChime &&
-      !this.groundingActive &&
-      this.fxBus &&
-      this.masterGain
+      (this.activeConfig.breathPhaseChime || this.activeConfig.breathHaptics) &&
+      !this.groundingActive
     ) {
       const bState = evaluateBreathPacer(this.activeConfig.breathPacer, elapsed);
       if (this.lastBreathPhaseIdx !== -1 && bState.phaseIndex !== this.lastBreathPhaseIdx) {
-        const scale = buildHarmonicPentatonicScale(audibleCarrierHz);
-        const noteHz =
-          bState.phase === 'inhale'
-            ? scale[3] * 2.0 // luminous fifth rise on inhale
-            : bState.phase === 'exhale'
-              ? scale[0] * 2.0 // warm root release on exhale
-              : scale[2] * 2.0; // gentle third whisper on hold
-        triggerAmbientChime(
-          this.ctx,
-          this.fxBus.dryInput,
-          this.fxBus.wetSend,
-          this.fxBus.shimmerSend,
-          noteHz,
-          now + 0.02,
-          bState.phase === 'inhale' ? -0.35 : 0.35,
-          false
-        );
+        if (this.activeConfig.breathPhaseChime && this.fxBus && this.masterGain) {
+          const scale = buildHarmonicPentatonicScale(audibleCarrierHz);
+          const noteHz =
+            bState.phase === 'inhale'
+              ? scale[3] * 2.0 // luminous fifth rise on inhale
+              : bState.phase === 'exhale'
+                ? scale[0] * 2.0 // warm root release on exhale
+                : scale[2] * 2.0; // gentle third whisper on hold
+          triggerAmbientChime(
+            this.ctx,
+            this.fxBus.dryInput,
+            this.fxBus.wetSend,
+            this.fxBus.shimmerSend,
+            noteHz,
+            now + 0.02,
+            bState.phase === 'inhale' ? -0.35 : 0.35,
+            false
+          );
+        }
+        if (this.activeConfig.breathHaptics && supportsHapticVibration()) {
+          try {
+            navigator.vibrate(getBreathHapticPattern(bState.phase));
+          } catch {
+            // ignore unsupported vibration errors
+          }
+        }
       }
       this.lastBreathPhaseIdx = bState.phaseIndex;
     }
@@ -3043,7 +3128,11 @@ export class ResonantAudioEngine {
     this.activeConfig = { ...next, entrainmentCurve: { ...next.entrainmentCurve } };
     if (!this.isPlaying || !this.ctx || !prev) return;
 
-    if (prev.voicing !== next.voicing || prev.entrainmentMode !== next.entrainmentMode) {
+    if (
+      prev.voicing !== next.voicing ||
+      prev.entrainmentMode !== next.entrainmentMode ||
+      prev.keyLockHarmonics !== next.keyLockHarmonics
+    ) {
       const elapsed = this.getElapsedSec();
       const pos = this.activeAmbientHandle?.getPlaybackPosition?.();
       if (pos) {
@@ -3071,7 +3160,7 @@ export class ResonantAudioEngine {
 
     const nextLayers = getEffectiveToneLayers(next);
     const primaryHz = nextLayers[0]?.hz ?? next.carrierHz;
-    const audibleCarrierHz = primaryHz < 20 ? SCHUMANN_AUDIBLE_CARRIER_HZ : primaryHz;
+    const audibleCarrierHz = resolveEffectiveCarrierHz(primaryHz, next);
     this.syncToneLayersLive(next, now);
 
     if (next.entrainmentMode === 'isochronic' && this.leftVoice) {
@@ -3187,7 +3276,7 @@ export class ResonantAudioEngine {
       midEnergy = mid / 36;
       trebleEnergy = treble / Math.max(1, len - 48);
 
-      // Extract real low/mid-band time-domain ripple displacement from ambient bus (or master fallback)
+      // Extract real low/mid-band time-domain ripple displacement + parabolic FFT dominant pitch from ambient bus
       const rippleSource = this.ambientAnalyser ?? this.analyser;
       if (this.timeBins.length !== rippleSource.fftSize) {
         this.timeBins = new Uint8Array(new ArrayBuffer(rippleSource.fftSize));
@@ -3201,6 +3290,31 @@ export class ResonantAudioEngine {
       }
       const lpWave = tapCount > 0 ? waveAcc / tapCount : 0;
       musicRippleSample = Math.max(-1, Math.min(1, lpWave * 2.4 + (bassEnergy * 0.65 + midEnergy * 0.35) * Math.sin(now * 14.0)));
+
+      // Lightweight (< 0.05 ms) parabolic FFT pitch tracker on ambient bus (melodies / handpan / MP3)
+      if (this.ambientFreqBins.length !== rippleSource.frequencyBinCount) {
+        this.ambientFreqBins = new Uint8Array(new ArrayBuffer(rippleSource.frequencyBinCount));
+      }
+      rippleSource.getByteFrequencyData(this.ambientFreqBins);
+      const pitchEst = estimateParabolicPitchHz(
+        this.ambientFreqBins,
+        this.ctx?.sampleRate ?? 44100,
+        rippleSource.fftSize,
+        {
+          minHz: 85,
+          maxHz: 1250,
+          prevHz: this.trackedMusicHz,
+          smoothing: 0.14,
+        }
+      );
+      if (pitchEst.confidence > 0.06) {
+        this.trackedMusicHz = pitchEst.hz;
+      }
+      this.trackedMusicConfidence = this.trackedMusicConfidence * 0.84 + pitchEst.confidence * 0.16;
+      this.trackedMusicEnergy = this.trackedMusicEnergy * 0.80 + pitchEst.energy * 0.20;
+    } else {
+      this.trackedMusicConfidence *= 0.85;
+      this.trackedMusicEnergy *= 0.85;
     }
 
     const gElapsed =
@@ -3253,11 +3367,81 @@ export class ResonantAudioEngine {
       streamPaused: streamDiag.paused,
       ambientRms: streamDiag.ambientRms,
       musicRippleSample,
+      trackedMusicHz: this.trackedMusicHz,
+      trackedMusicConfidence: this.trackedMusicConfidence,
+      musicEnergy: this.trackedMusicEnergy,
+      carrierAudible: cfg.carrierVolume > 0.015 && cfg.masterVolume > 0.01,
       activeTones:
         activeTones.length > 0
           ? activeTones
           : [{ hz: cfg.carrierHz < 20 ? SCHUMANN_AUDIBLE_CARRIER_HZ : cfg.carrierHz, amp: 1.0 }],
     };
+  }
+
+  /**
+   * Touch-to-Resonate interactive plate tap: strikes a delicate, key-matched physical-modeled
+   * Tibetan Singing Bowl into the 6s cathedral reverb FX bus (protected by 30 Hz DC blocker + -1 dB limiter).
+   */
+  public triggerInteractiveBowlTap(config: SessionConfig, panNormalized = 0): void {
+    const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (nowMs - this.lastBowlTapMs < 140) return;
+    this.lastBowlTapMs = nowMs;
+
+    try {
+      const ctx = this.ensureContext();
+      if (ctx.state === 'suspended') {
+        void ctx.resume();
+      }
+
+      let fx = this.isPlaying ? this.fxBus : null;
+      if (!fx) {
+        if (!this.tapFxBus) {
+          const tapMaster = ctx.createGain();
+          tapMaster.gain.setValueAtTime(Math.max(0.25, config.masterVolume * 0.58), ctx.currentTime);
+          const dcBlocker = ctx.createBiquadFilter();
+          dcBlocker.type = 'highpass';
+          dcBlocker.frequency.setValueAtTime(DC_BLOCKER_HZ, ctx.currentTime);
+          dcBlocker.Q.setValueAtTime(0.707, ctx.currentTime);
+          const limiter = ctx.createDynamicsCompressor();
+          limiter.threshold.setValueAtTime(MASTER_LIMITER_THRESHOLD_DB, ctx.currentTime);
+          limiter.knee.setValueAtTime(4, ctx.currentTime);
+          limiter.ratio.setValueAtTime(12, ctx.currentTime);
+          limiter.attack.setValueAtTime(0.003, ctx.currentTime);
+          limiter.release.setValueAtTime(0.12, ctx.currentTime);
+          tapMaster.connect(dcBlocker);
+          dcBlocker.connect(limiter);
+          limiter.connect(ctx.destination);
+          this.tapFxBus = buildMasterAmbienceBus(ctx, tapMaster, ctx.currentTime);
+        }
+        fx = this.tapFxBus;
+      }
+
+      // Compute consonant key-matched fundamental from active R2 suite key or carrier Hz
+      const suite = PREBUILT_SESSIONS.find((s) => s.id === config.trackId);
+      const rawHz = config.carrierHz < 20 ? SCHUMANN_AUDIBLE_CARRIER_HZ : config.carrierHz;
+      const aligned = computeKeyLockAlignment(rawHz, suite?.musicalKey ?? null);
+      // Map horizontal tap position [-1..1] across a warm 5-note pentatonic bowl register (~180..440 Hz)
+      let baseRoot = aligned.rootHz;
+      while (baseRoot > 340) baseRoot *= 0.5;
+      while (baseRoot < 150) baseRoot *= 2.0;
+      const scale = buildHarmonicPentatonicScale(baseRoot);
+      const safePan = Math.max(-0.85, Math.min(0.85, panNormalized));
+      const idx = Math.max(0, Math.min(scale.length - 1, Math.round(((safePan + 0.85) / 1.7) * (scale.length - 1))));
+      const bowlHz = scale[idx] ?? baseRoot;
+
+      triggerPhysicalSingingBowl(
+        ctx,
+        fx.dryInput,
+        fx.wetSend,
+        fx.shimmerSend,
+        bowlHz,
+        ctx.currentTime + 0.008,
+        safePan * 0.72,
+        () => Math.random()
+      );
+    } catch {
+      // ignore if audio context cannot unlock yet
+    }
   }
 
   /**
@@ -3288,8 +3472,20 @@ export class ResonantAudioEngine {
 
     masterGain.gain.setValueAtTime(0.0001, 0);
     masterGain.gain.linearRampToValueAtTime(peakMaster, fadeIn);
-    masterGain.gain.setValueAtTime(peakMaster, Math.max(fadeIn, durationSec - fadeOut));
-    masterGain.gain.linearRampToValueAtTime(0.0001, durationSec);
+    if (config.sleepFadeEnabled) {
+      const fadeWin = Math.min(SLEEP_FADE_WINDOW_SEC, durationSec * 0.5);
+      const fadeStart = Math.max(fadeIn, durationSec - fadeWin);
+      masterGain.gain.setValueAtTime(peakMaster, fadeStart);
+      const steps = 24;
+      for (let i = 1; i <= steps; i++) {
+        const rem = fadeWin * (1 - i / steps);
+        const g = Math.max(0.0001, peakMaster * computeSleepFadeGain(rem, fadeWin));
+        masterGain.gain.linearRampToValueAtTime(g, fadeStart + (fadeWin * i) / steps);
+      }
+    } else {
+      masterGain.gain.setValueAtTime(peakMaster, Math.max(fadeIn, durationSec - fadeOut));
+      masterGain.gain.linearRampToValueAtTime(0.0001, durationSec);
+    }
 
     const dcBlocker = offline.createBiquadFilter();
     dcBlocker.type = 'highpass';
@@ -3324,7 +3520,7 @@ export class ResonantAudioEngine {
     const offlineTones = getEffectiveToneLayers(config);
     const offlineNorm = computeToneLayerNormalization(offlineTones);
     const primaryOfflineHz = offlineTones[0]?.hz ?? config.carrierHz;
-    const audibleCarrierHz = primaryOfflineHz < 20 ? SCHUMANN_AUDIBLE_CARRIER_HZ : primaryOfflineHz;
+    const audibleCarrierHz = resolveEffectiveCarrierHz(primaryOfflineHz, config);
     offlineTones.forEach((layer, idx) => {
       const eff = offlineNorm.effectiveLevels[idx] ?? 0;
       if (eff <= 0.001) return;
@@ -3332,8 +3528,17 @@ export class ResonantAudioEngine {
       layerGain.gain.setValueAtTime(eff, 0);
       layerGain.connect(carrierGain);
       const pan = offlineTones.length <= 1 ? 0 : (idx / Math.max(1, offlineTones.length - 1) - 0.5) * 0.44;
-      const hz = layer.hz < 20 ? SCHUMANN_AUDIBLE_CARRIER_HZ : layer.hz;
-      buildResonantVoice(offline, hz, config.voicing, layerGain, 0, pan, fxBus.wetSend);
+      const hz = resolveEffectiveCarrierHz(layer.hz, config);
+      buildResonantVoice(
+        offline,
+        hz,
+        config.voicing,
+        layerGain,
+        0,
+        pan,
+        fxBus.wetSend,
+        Boolean(config.keyLockHarmonics)
+      );
     });
 
     const scheduleCurve = (

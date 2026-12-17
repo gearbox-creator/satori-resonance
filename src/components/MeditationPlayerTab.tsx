@@ -9,6 +9,7 @@ import {
   Globe,
   Headphones,
   Link2,
+  Lock,
   Music,
   Pause,
   Play,
@@ -20,6 +21,7 @@ import {
   Sun,
   Trash2,
   Upload,
+  Vibrate,
   Waves,
   Wind,
 } from 'lucide-react';
@@ -32,10 +34,12 @@ import {
   INTENTION_FILTERS,
   SCHUMANN_AUDIBLE_CARRIER_HZ,
   SCHUMANN_MOD_HZ,
+  computeKeyLockAlignment,
   evaluateAutoLightJourney,
   evaluateEntrainmentHz,
   getBrainwaveBand,
   getEffectiveToneLayers,
+  supportsHapticVibration,
   withSingleCarrierTone,
   type BreathPacerMode,
   type BreathPacerState,
@@ -48,6 +52,7 @@ import {
 } from '../data/presets';
 import type { SavedStitchAlbumMeta } from '../engine/albumStore';
 import {
+  PREBUILT_SESSIONS,
   PROCEDURAL_SCENES,
   getAudioLabel,
   type GroundingTelemetry,
@@ -145,6 +150,8 @@ interface MeditationPlayerTabProps {
   visualOverride?: ActiveVisualOverride | null;
   isFullscreenVisualizer: boolean;
   onSetFullscreenVisualizer: (next: boolean) => void;
+  sleepBlackout: boolean;
+  onSetSleepBlackout: (next: boolean) => void;
 }
 
 const TIMER_MINUTES = [5, 10, 15, 20, 30, 45, 60];
@@ -203,6 +210,8 @@ export const MeditationPlayerTab: React.FC<MeditationPlayerTabProps> = ({
   visualOverride,
   isFullscreenVisualizer,
   onSetFullscreenVisualizer,
+  sleepBlackout,
+  onSetSleepBlackout,
 }) => {
   // Clean initial launch: all 4 accordion drawers collapsed by default across desktop & mobile
   const [libraryOpen, setLibraryOpen] = useState<boolean>(DEFAULT_DRAWER_STATES.library);
@@ -421,6 +430,16 @@ export const MeditationPlayerTab: React.FC<MeditationPlayerTabProps> = ({
       : config.entrainmentMode.charAt(0).toUpperCase() + config.entrainmentMode.slice(1);
   const studioSummary = `${entrainmentTitle} · Breath ${breathMeta.shortLabel}`;
 
+  const activeSuiteMeta = useMemo(
+    () => PREBUILT_SESSIONS.find((s) => s.id === config.trackId) ?? null,
+    [config.trackId]
+  );
+  const keyLockPreview = useMemo(() => {
+    const rawHz = config.carrierHz < 20 ? SCHUMANN_AUDIBLE_CARRIER_HZ : config.carrierHz;
+    return computeKeyLockAlignment(rawHz, activeSuiteMeta?.musicalKey ?? null);
+  }, [config.carrierHz, activeSuiteMeta?.musicalKey]);
+  const hapticSupported = useMemo(() => supportsHapticVibration(), []);
+
   return (
     <div className="w-full min-w-0 space-y-4 sm:space-y-5">
       {/* Visualizer Canvas */}
@@ -437,6 +456,8 @@ export const MeditationPlayerTab: React.FC<MeditationPlayerTabProps> = ({
         onGroundNow={onGroundNow}
         isFullscreen={isFullscreenVisualizer}
         onSetFullscreen={onSetFullscreenVisualizer}
+        sleepBlackout={sleepBlackout}
+        onSetSleepBlackout={onSetSleepBlackout}
       />
 
       {/* Always-Visible Hero: Now Playing + Transport + State of Mind */}
@@ -950,18 +971,52 @@ export const MeditationPlayerTab: React.FC<MeditationPlayerTabProps> = ({
                 </button>
               ))}
               {config.breathPacer !== 'off' && (
-                <button
-                  type="button"
-                  onClick={() => onChangeConfig((p) => ({ ...p, breathPhaseChime: !p.breathPhaseChime }))}
-                  className={`inline-flex min-h-[36px] items-center gap-1 rounded-full border px-3 py-1 text-xs font-medium transition ${
-                    config.breathPhaseChime
-                      ? 'border-cyan-400/50 bg-cyan-500/15 text-cyan-200'
-                      : 'border-slate-700 bg-slate-950 text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  <Bell className="h-3.5 w-3.5" />
-                  Phase Chime
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => onChangeConfig((p) => ({ ...p, breathPhaseChime: !p.breathPhaseChime }))}
+                    className={`inline-flex min-h-[36px] items-center gap-1 rounded-full border px-3 py-1 text-xs font-medium transition ${
+                      config.breathPhaseChime
+                        ? 'border-cyan-400/50 bg-cyan-500/15 text-cyan-200'
+                        : 'border-slate-700 bg-slate-950 text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <Bell className="h-3.5 w-3.5" />
+                    Phase Chime
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={!hapticSupported}
+                    aria-pressed={hapticSupported && config.breathHaptics}
+                    title={
+                      hapticSupported
+                        ? 'Eyes-closed vibration cues: rising double-pulse on Inhale, soft single pulse on Hold/Exhale'
+                        : 'Haptic cues require a mobile browser with vibration support (e.g. Android Chrome)'
+                    }
+                    onClick={() => {
+                      const nextVal = !config.breathHaptics;
+                      onChangeConfig((p) => ({ ...p, breathHaptics: nextVal }));
+                      if (nextVal && supportsHapticVibration()) {
+                        try {
+                          navigator.vibrate([24]);
+                        } catch {
+                          // ignore
+                        }
+                      }
+                    }}
+                    className={`inline-flex min-h-[36px] items-center gap-1 rounded-full border px-3 py-1 text-xs font-medium transition ${
+                      !hapticSupported
+                        ? 'cursor-not-allowed border-slate-800 bg-slate-950/50 text-slate-600 opacity-65'
+                        : config.breathHaptics
+                          ? 'border-emerald-400/55 bg-emerald-500/15 text-emerald-100'
+                          : 'border-slate-700 bg-slate-950 text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <Vibrate className="h-3.5 w-3.5" />
+                    Haptic Cues
+                  </button>
+                </>
               )}
             </div>
           </div>
@@ -1017,7 +1072,28 @@ export const MeditationPlayerTab: React.FC<MeditationPlayerTabProps> = ({
           {/* 2. Voicing & Entrainment Mode */}
           <div className="grid gap-5 lg:grid-cols-2">
             <div className="space-y-2.5 rounded-xl border border-slate-800/90 bg-slate-950/50 p-4">
-              <h4 className="text-xs font-semibold tracking-wider text-slate-300 uppercase">Resonant Voicing</h4>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h4 className="text-xs font-semibold tracking-wider text-slate-300 uppercase">Resonant Voicing</h4>
+                <button
+                  type="button"
+                  aria-pressed={config.keyLockHarmonics}
+                  onClick={() =>
+                    onChangeConfig((p) => ({ ...p, keyLockHarmonics: !p.keyLockHarmonics }))
+                  }
+                  title="Align carrier harmonics to the active suite's musical key with just-intonation 5th/sub-octave shimmer and ±0.08 Hz analog warmth"
+                  className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition ${
+                    config.keyLockHarmonics
+                      ? 'border-amber-400/60 bg-amber-400/18 text-amber-100 shadow-sm shadow-amber-500/10'
+                      : 'border-slate-700/80 bg-slate-900/70 text-slate-400 hover:border-slate-600 hover:text-slate-200'
+                  }`}
+                >
+                  <Lock className="h-3 w-3" />
+                  Key-Lock
+                  {activeSuiteMeta?.musicalKey && (
+                    <span className="font-mono text-[10px] opacity-80">· {activeSuiteMeta.musicalKey}</span>
+                  )}
+                </button>
+              </div>
               <div className="grid grid-cols-3 gap-2">
                 {(
                   [
@@ -1041,6 +1117,16 @@ export const MeditationPlayerTab: React.FC<MeditationPlayerTabProps> = ({
                   </button>
                 ))}
               </div>
+              {config.keyLockHarmonics && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-400/20 bg-amber-500/8 px-2.5 py-1.5 text-[11px] text-amber-100/90">
+                  <span>
+                    {keyLockPreview.musicalKey
+                      ? `${keyLockPreview.musicalKey} · ${keyLockPreview.intervalLabel} (${keyLockPreview.alignedHz} Hz)`
+                      : 'Warm Just Voicing · Root + 5th + Sub-Octave'}
+                  </span>
+                  <span className="font-mono text-[10px] text-amber-300/80">±0.08 Hz analog warmth</span>
+                </div>
+              )}
             </div>
 
             <div className="space-y-2.5 rounded-xl border border-slate-800/90 bg-slate-950/50 p-4">

@@ -10,11 +10,52 @@ interface UseMediaSessionOptions {
   onPlay: () => void;
   onPause: () => void;
   onStop: () => void;
+  onPreviousTrack?: () => void;
+  onNextTrack?: () => void;
+}
+
+export interface MediaSessionActionHandlers {
+  onPlay: () => void;
+  onPause: () => void;
+  onStop: () => void;
+  onPreviousTrack?: () => void;
+  onNextTrack?: () => void;
+}
+
+/**
+ * Pure helper that binds play/pause/stop/previoustrack/nexttrack handlers to a MediaSession-like
+ * object and returns a cleanup callback (enables direct unit testing without DOM mounting).
+ */
+export function bindMediaSessionHandlers(
+  ms: Pick<MediaSession, 'setActionHandler'>,
+  handlers: MediaSessionActionHandlers
+): () => void {
+  const setHandler = (action: MediaSessionAction, handler: MediaSessionActionHandler | null) => {
+    try {
+      ms.setActionHandler(action, handler);
+    } catch {
+      // ignore unsupported actions
+    }
+  };
+
+  setHandler('play', () => handlers.onPlay());
+  setHandler('pause', () => handlers.onPause());
+  setHandler('stop', () => handlers.onStop());
+  setHandler('previoustrack', handlers.onPreviousTrack ? () => handlers.onPreviousTrack!() : null);
+  setHandler('nexttrack', handlers.onNextTrack ? () => handlers.onNextTrack!() : null);
+
+  return () => {
+    setHandler('play', null);
+    setHandler('pause', null);
+    setHandler('stop', null);
+    setHandler('previoustrack', null);
+    setHandler('nexttrack', null);
+  };
 }
 
 /**
  * Syncs Media Session API metadata, playbackState, positionState, and
- * play/pause/stop action handlers for Android/iOS lock screens and Bluetooth earbuds.
+ * play/pause/stop/previoustrack/nexttrack action handlers for Android/iOS lock screens & earbuds.
  */
 export function useMediaSession({
   title,
@@ -26,6 +67,8 @@ export function useMediaSession({
   onPlay,
   onPause,
   onStop,
+  onPreviousTrack,
+  onNextTrack,
 }: UseMediaSessionOptions): void {
   useEffect(() => {
     if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
@@ -68,24 +111,12 @@ export function useMediaSession({
 
   useEffect(() => {
     if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
-    const ms = navigator.mediaSession;
-
-    const setHandler = (action: MediaSessionAction, handler: MediaSessionActionHandler | null) => {
-      try {
-        ms.setActionHandler(action, handler);
-      } catch {
-        // ignore unsupported actions
-      }
-    };
-
-    setHandler('play', () => onPlay());
-    setHandler('pause', () => onPause());
-    setHandler('stop', () => onStop());
-
-    return () => {
-      setHandler('play', null);
-      setHandler('pause', null);
-      setHandler('stop', null);
-    };
-  }, [onPlay, onPause, onStop]);
+    return bindMediaSessionHandlers(navigator.mediaSession, {
+      onPlay,
+      onPause,
+      onStop,
+      onPreviousTrack,
+      onNextTrack,
+    });
+  }, [onPlay, onPause, onStop, onPreviousTrack, onNextTrack]);
 }
