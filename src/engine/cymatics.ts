@@ -217,11 +217,18 @@ export function formatToneStackSummary(
 export const CHLADNI_SQUARE_C = 21.12;
 
 /** Circular brass plate Chladni's Law constant: f_mn = CHLADNI_CIRCLE_C * (m + 2*n)^2.
- * Calibrated so (6, 2) / (0, 5) resonate cleanly at 528.0 Hz (5.28 * 100) and (7, 2) at 638.9 Hz. */
-export const CHLADNI_CIRCLE_C = 5.28;
+ * Calibrated for a large studio brass disc so signature frequencies (136.1, 174, 285, 396, 432,
+ * 528, 639, 741, 852, 963 Hz) each lock onto a visually distinct symmetry order & archetype,
+ * with full 0.5x–6.0x headroom up to m=24, n=12 (6,267 Hz, zero ceiling clamp). */
+export const CHLADNI_CIRCLE_C = 2.72;
 
-/** High-Q brass plate modal damping factor (gamma ≈ 0.048 -> Q = 1 / gamma ≈ 20.8). */
-export const CHLADNI_PLATE_GAMMA = 0.048;
+/** High-Q brass plate modal damping factor (gamma = 0.0105 -> Q = 1 / gamma ≈ 95.2). */
+export const CHLADNI_PLATE_GAMMA = 0.0105;
+
+/** Default axisymmetric radial J_0 companion coupling ratio when a mode does not specify one. */
+export const CHLADNI_CIRCLE_RADIAL_BETA = 0.36;
+
+export type ChladniArchetype = 'star-web' | 'cellular' | 'lotus' | 'kirchhoff-square';
 
 export interface ChladniPlateMode {
   id: string;
@@ -234,43 +241,60 @@ export interface ChladniPlateMode {
   sign: 1 | -1;
   /** Natural physical eigenfrequency in Hz governed by Chladni's Law. */
   eigenHz: number;
-  /** Relative transducer modal coupling (1.0 primary, 0.68 companion radial/sub-harmonic). */
+  /** Relative transducer modal coupling (1.0 primary). */
   coupling: number;
+  /** Mode-specific axisymmetric J_0 radial coupling (0.0–0.08 Star-Web, 0.18–0.28 Cellular, 0.34–0.42 Lotus). */
+  radialBeta: number;
+  /** Optional subtle 2*m harmonic overtone coupling for interlocking Cellular/Honeycomb lattices. */
+  harmonic2Amp: number;
+  /** Geometric coupling archetype for visual diversity across the frequency spectrum. */
+  archetype: ChladniArchetype;
 }
 
 const RAW_SQUARE_MODES: ReadonlyArray<[number, number, 1 | -1]> = [
-  [1, 2, 1],   // n^2+m^2 = 5   ->  105.60 Hz
-  [2, 2, 1],   // 8             ->  168.96 Hz
-  [1, 3, 1],   // 10            ->  211.20 Hz
-  [2, 3, -1],  // 13            ->  274.56 Hz
-  [1, 4, 1],   // 17            ->  359.04 Hz
-  [3, 3, 1],   // 18            ->  380.16 Hz
-  [2, 4, -1],  // 20            ->  422.40 Hz
-  [3, 4, 1],   // 25            ->  528.00 Hz
-  [1, 5, -1],  // 26            ->  549.12 Hz
-  [2, 5, 1],   // 29            ->  612.48 Hz
-  [4, 4, 1],   // 32            ->  675.84 Hz
-  [3, 5, -1],  // 34            ->  718.08 Hz
-  [1, 6, 1],   // 37            ->  781.44 Hz
-  [2, 6, -1],  // 40            ->  844.80 Hz
-  [4, 5, 1],   // 41            ->  865.92 Hz
-  [3, 6, 1],   // 45            ->  950.40 Hz
-  [5, 5, 1],   // 50            -> 1056.00 Hz
-  [4, 6, -1],  // 52            -> 1098.24 Hz
-  [2, 7, 1],   // 53            -> 1119.36 Hz
-  [3, 7, -1],  // 58            -> 1224.96 Hz
-  [5, 6, 1],   // 61            -> 1288.32 Hz
-  [4, 7, -1],  // 65            -> 1372.80 Hz
-  [2, 8, 1],   // 68            -> 1436.16 Hz
-  [3, 8, 1],   // 73            -> 1541.76 Hz
-  [5, 7, -1],  // 74            -> 1562.88 Hz
-  [4, 8, 1],   // 80            -> 1689.60 Hz
-  [6, 7, -1],  // 85            -> 1795.20 Hz
-  [5, 8, 1],   // 89            -> 1879.68 Hz
-  [6, 8, -1],  // 100           -> 2112.00 Hz
-  [5, 9, 1],   // 106           -> 2238.72 Hz
-  [7, 8, -1],  // 113           -> 2386.56 Hz
-  [8, 9, 1],   // 145           -> 3062.40 Hz
+  [1, 2, 1],    // n^2+m^2 =   5 ->  105.60 Hz
+  [2, 2, 1],    //             8 ->  168.96 Hz
+  [1, 3, 1],    //            10 ->  211.20 Hz
+  [2, 3, -1],   //            13 ->  274.56 Hz
+  [1, 4, 1],    //            17 ->  359.04 Hz
+  [3, 3, 1],    //            18 ->  380.16 Hz
+  [2, 4, -1],   //            20 ->  422.40 Hz
+  [3, 4, 1],    //            25 ->  528.00 Hz
+  [1, 5, -1],   //            26 ->  549.12 Hz
+  [2, 5, 1],    //            29 ->  612.48 Hz
+  [4, 4, 1],    //            32 ->  675.84 Hz
+  [3, 5, -1],   //            34 ->  718.08 Hz
+  [1, 6, 1],    //            37 ->  781.44 Hz
+  [2, 6, -1],   //            40 ->  844.80 Hz
+  [4, 5, 1],    //            41 ->  865.92 Hz
+  [3, 6, 1],    //            45 ->  950.40 Hz
+  [5, 5, 1],    //            50 -> 1056.00 Hz
+  [4, 6, -1],   //            52 -> 1098.24 Hz
+  [2, 7, 1],    //            53 -> 1119.36 Hz
+  [3, 7, -1],   //            58 -> 1224.96 Hz
+  [5, 6, 1],    //            61 -> 1288.32 Hz
+  [4, 7, -1],   //            65 -> 1372.80 Hz
+  [2, 8, 1],    //            68 -> 1436.16 Hz
+  [3, 8, 1],    //            73 -> 1541.76 Hz
+  [5, 7, -1],   //            74 -> 1562.88 Hz
+  [4, 8, 1],    //            80 -> 1689.60 Hz
+  [6, 7, -1],   //            85 -> 1795.20 Hz
+  [5, 8, 1],    //            89 -> 1879.68 Hz
+  [6, 8, -1],   //           100 -> 2112.00 Hz
+  [5, 9, 1],    //           106 -> 2238.72 Hz
+  [7, 8, -1],   //           113 -> 2386.56 Hz
+  [6, 9, 1],    //           117 -> 2471.04 Hz
+  [7, 9, -1],   //           130 -> 2745.60 Hz
+  [6, 10, 1],   //           136 -> 2872.32 Hz
+  [8, 9, -1],   //           145 -> 3062.40 Hz
+  [7, 10, 1],   //           149 -> 3146.88 Hz
+  [8, 10, 1],   //           164 -> 3463.68 Hz
+  [9, 10, -1],  //           181 -> 3822.72 Hz
+  [9, 11, 1],   //           202 -> 4266.24 Hz
+  [10, 11, -1], //           221 -> 4667.52 Hz
+  [10, 12, 1],  //           244 -> 5153.28 Hz
+  [11, 13, -1], //           290 -> 6124.80 Hz
+  [12, 14, 1],  //           340 -> 7180.80 Hz
 ];
 
 export const SQUARE_PLATE_MODES: readonly ChladniPlateMode[] = RAW_SQUARE_MODES.map(
@@ -282,56 +306,67 @@ export const SQUARE_PLATE_MODES: readonly ChladniPlateMode[] = RAW_SQUARE_MODES.
     sign,
     eigenHz: Number((CHLADNI_SQUARE_C * (n * n + m * m)).toFixed(4)),
     coupling: 1.0,
+    radialBeta: 0,
+    harmonic2Amp: 0,
+    archetype: 'kirchhoff-square',
   })
 );
 
-// Circular plate: (m = angular nodal diameters, n = radial nodal circles, coupling)
-// Natural Chladni degeneracies (m + 2n = const) pair azimuthal lotus modes with radial/sub-harmonic
-// companions, producing authentic closed circular Ernst Chladni mandalas purely from the physics.
-const RAW_CIRCLE_MODES: ReadonlyArray<[number, number, number]> = [
-  [2, 1, 1.0],   // m+2n = 4  ->   84.48 Hz
-  [0, 2, 0.68],  // 4         ->   84.48 Hz
-  [3, 1, 1.0],   // 5         ->  132.00 Hz
-  [4, 1, 1.0],   // 6         ->  190.08 Hz
-  [0, 3, 0.68],  // 6         ->  190.08 Hz
-  [5, 1, 1.0],   // 7         ->  258.72 Hz
-  [3, 2, 0.68],  // 7         ->  258.72 Hz
-  [4, 2, 1.0],   // 8         ->  337.92 Hz
-  [0, 4, 0.68],  // 8         ->  337.92 Hz
-  [5, 2, 1.0],   // 9         ->  427.68 Hz
-  [3, 3, 0.68],  // 9         ->  427.68 Hz
-  [6, 2, 1.0],   // 10        ->  528.00 Hz
-  [0, 5, 0.68],  // 10        ->  528.00 Hz
-  [7, 2, 1.0],   // 11        ->  638.88 Hz
-  [3, 4, 0.68],  // 11        ->  638.88 Hz
-  [8, 2, 1.0],   // 12        ->  760.32 Hz
-  [4, 4, 0.68],  // 12        ->  760.32 Hz
-  [9, 2, 1.0],   // 13        ->  892.32 Hz
-  [3, 5, 0.68],  // 13        ->  892.32 Hz
-  [10, 2, 1.0],  // 14        -> 1034.88 Hz
-  [0, 7, 0.68],  // 14        -> 1034.88 Hz
-  [9, 3, 1.0],   // 15        -> 1188.00 Hz
-  [3, 6, 0.68],  // 15        -> 1188.00 Hz
-  [12, 2, 1.0],  // 16        -> 1351.68 Hz
-  [8, 4, 0.72],  // 16        -> 1351.68 Hz
-  [12, 3, 1.0],  // 18        -> 1710.72 Hz
-  [6, 6, 0.68],  // 18        -> 1710.72 Hz
-  [12, 4, 1.0],  // 20        -> 2112.00 Hz
-  [0, 10, 0.65], // 20        -> 2112.00 Hz
-  [14, 4, 1.0],  // 22        -> 2555.52 Hz
-  [16, 4, 1.0],  // 24        -> 3041.28 Hz
-  [8, 8, 0.68],  // 24        -> 3041.28 Hz
+// Circular plate: [m (angular nodal diameters), n (radial nodal circles), archetype, radialBeta, harmonic2Amp]
+// Every entry obeys Chladni's circular-plate Law f_mn = CHLADNI_CIRCLE_C * (m + 2*n)^2, spanning
+// m up to 24 and n up to 12 (6,267 Hz) with varied coupling archetypes:
+//   - star-web (beta 0.00–0.08): crisp classic radiating spoke-and-ring Chladni plates (e.g. 639 Hz)
+//   - cellular (beta 0.18–0.28 + 2*m overtone): interlocking honeycomb / arched nodal cells (e.g. 528, 963 Hz)
+//   - lotus    (beta 0.34–0.42): sacred curved flower-petal rosettes (e.g. 174, 432 Hz)
+const RAW_CIRCLE_MODES: ReadonlyArray<[number, number, ChladniArchetype, number, number]> = [
+  [2,  2, 'lotus',    0.36, 0.00], // p= 6 ->   97.92 Hz
+  [3,  2, 'star-web', 0.05, 0.00], // p= 7 ->  133.28 Hz (136.1 Hz OM)
+  [4,  2, 'lotus',    0.38, 0.00], // p= 8 ->  174.08 Hz (174 Hz Grounding)
+  [5,  2, 'cellular', 0.22, 0.28], // p= 9 ->  220.32 Hz
+  [6,  2, 'star-web', 0.04, 0.00], // p=10 ->  272.00 Hz (285 Hz Restoration)
+  [5,  3, 'lotus',    0.36, 0.00], // p=11 ->  329.12 Hz
+  [4,  4, 'cellular', 0.24, 0.30], // p=12 ->  391.68 Hz (396 Hz Release)
+  [7,  3, 'lotus',    0.35, 0.00], // p=13 ->  459.68 Hz (432 Hz Alignment)
+  [6,  4, 'cellular', 0.22, 0.30], // p=14 ->  533.12 Hz (528 Hz Heart Coherence)
+  [9,  3, 'star-web', 0.03, 0.00], // p=15 ->  612.00 Hz (639 Hz Compassion Star-Web)
+  [8,  4, 'lotus',    0.38, 0.00], // p=16 ->  696.32 Hz
+  [7,  5, 'cellular', 0.24, 0.28], // p=17 ->  786.08 Hz (741 Hz Mental Clarity)
+  [10, 4, 'star-web', 0.06, 0.00], // p=18 ->  881.28 Hz (852 Hz Inner Vision)
+  [11, 4, 'cellular', 0.20, 0.32], // p=19 ->  981.92 Hz (963 Hz Gamma Crystalline Disc)
+  [12, 4, 'lotus',    0.36, 0.00], // p=20 -> 1088.00 Hz
+  [9,  6, 'star-web', 0.04, 0.00], // p=21 -> 1199.52 Hz
+  [12, 5, 'cellular', 0.22, 0.30], // p=22 -> 1316.48 Hz
+  [13, 5, 'lotus',    0.35, 0.00], // p=23 -> 1438.88 Hz
+  [12, 6, 'star-web', 0.05, 0.00], // p=24 -> 1566.72 Hz (432 Hz @ 6.0x)
+  [15, 5, 'cellular', 0.24, 0.30], // p=25 -> 1700.00 Hz
+  [14, 6, 'lotus',    0.36, 0.00], // p=26 -> 1838.72 Hz
+  [15, 6, 'cellular', 0.21, 0.30], // p=27 -> 1982.88 Hz (528 Hz @ 6.0x)
+  [16, 6, 'star-web', 0.04, 0.00], // p=28 -> 2132.48 Hz
+  [15, 7, 'lotus',    0.35, 0.00], // p=29 -> 2287.52 Hz (639 Hz @ 6.0x)
+  [16, 7, 'cellular', 0.22, 0.28], // p=30 -> 2448.00 Hz
+  [17, 7, 'star-web', 0.05, 0.00], // p=31 -> 2613.92 Hz (741 Hz @ 6.0x)
+  [18, 7, 'lotus',    0.34, 0.00], // p=32 -> 2785.28 Hz
+  [18, 8, 'cellular', 0.22, 0.30], // p=34 -> 3144.32 Hz (852 Hz @ 6.0x)
+  [20, 8, 'star-web', 0.04, 0.00], // p=36 -> 3525.12 Hz (963 Hz @ 6.0x)
+  [20, 9, 'cellular', 0.20, 0.28], // p=38 -> 3927.68 Hz
+  [20,10, 'lotus',    0.34, 0.00], // p=40 -> 4352.00 Hz
+  [22,10, 'star-web', 0.05, 0.00], // p=42 -> 4798.08 Hz
+  [23,11, 'cellular', 0.22, 0.28], // p=45 -> 5508.00 Hz
+  [24,12, 'lotus',    0.34, 0.00], // p=48 -> 6266.88 Hz (m=24, n=12 headroom!)
 ];
 
 export const CIRCLE_PLATE_MODES: readonly ChladniPlateMode[] = RAW_CIRCLE_MODES.map(
-  ([m, n, coupling]) => ({
+  ([m, n, archetype, radialBeta, harmonic2Amp]) => ({
     id: `circ-${m}-${n}`,
     geometry: 'circle',
     p1: m,
     p2: n,
     sign: 1,
     eigenHz: Number((CHLADNI_CIRCLE_C * Math.pow(m + 2 * n, 2)).toFixed(4)),
-    coupling,
+    coupling: 1.0,
+    radialBeta,
+    harmonic2Amp,
+    archetype,
   })
 );
 
@@ -369,9 +404,17 @@ export function plateScaleToFreqMultiplier(plateScale = 1.0): number {
 }
 
 /**
- * True physical Kirchhoff-Love / Chladni's Law Lorentzian modal resonance solver.
- * Evaluates all 32 physical plate eigenmodes against 1..4 active tone layers in < 0.05 ms,
- * returning the top 4 RMS-normalized excited modes and resonance sharpness for GPU synthesis.
+ * True physical Kirchhoff-Love / Chladni's Law High-Q Lorentzian modal resonance solver.
+ *
+ * Uses high-Q brass damping (Q ≈ 95, gamma = 0.0105) with harmonic symmetry coupling so each active
+ * tone layer locks cleanly onto its strongest physical eigenmode instead of bleeding across
+ * mismatched angular symmetries:
+ * - Circle Plate: locks each tone to its dominant integer azimuthal mode (m0, n0) paired with its
+ *   axisymmetric radial companion beta * J_0(k_0 * r) (beta = 0.50), allowing only harmonically
+ *   compatible co-resonators (m0, 2*m0, or m = 0) for that tone.
+ * - Square Plate: locks each tone to its dominant Kirchhoff-Love (n0, m0, sign0) eigenmode,
+ *   allowing only same-parity (sign === sign0) close neighbors to co-resonate.
+ * - Multi-tone chords (e.g. 528 + 963 Hz) excite each tone's dominant mode simultaneously.
  */
 export function computeLorentzianPlateModes(
   geometry: 'circle' | 'square',
@@ -380,7 +423,7 @@ export function computeLorentzianPlateModes(
   gamma = CHLADNI_PLATE_GAMMA
 ): LorentzianPlateResult {
   const bank = geometry === 'square' ? SQUARE_PLATE_MODES : CIRCLE_PLATE_MODES;
-  const safeGamma = Math.max(0.005, Math.min(0.5, Number.isFinite(gamma) ? gamma : CHLADNI_PLATE_GAMMA));
+  const safeGamma = Math.max(0.002, Math.min(0.5, Number.isFinite(gamma) ? gamma : CHLADNI_PLATE_GAMMA));
   const scaleMul = plateScaleToFreqMultiplier(plateScale);
 
   // Filter active tones (fallback to 528 Hz if empty/muted so the plate always has a valid resting mode)
@@ -395,52 +438,167 @@ export function computeLorentzianPlateModes(
     activeTones.push({ fEff: 528 * scaleMul, amp: 1.0 });
   }
 
-  // Track best pure Lorentzian match per tone for physical resonance sharpness (0..1)
-  const toneMaxLor = new Float64Array(activeTones.length);
-  const scored: Array<{ mode: ChladniPlateMode; rawResponse: number }> = new Array(bank.length);
+  const lorentzian = (fEff: number, fMn: number): number => {
+    const dampTerm = safeGamma * fEff * fMn;
+    const diffTerm = fEff * fEff - fMn * fMn;
+    const denom = Math.hypot(diffTerm, dampTerm);
+    return denom > 1e-9 ? dampTerm / denom : 1.0;
+  };
 
-  for (let mIdx = 0; mIdx < bank.length; mIdx++) {
-    const mode = bank[mIdx];
-    const fMn = mode.eigenHz;
-    const fMn2 = fMn * fMn;
-    let raw = 0;
+  // Accumulate per-mode physical excitation & synthesis weights across all active tones
+  const modeById = new Map<string, { mode: ChladniPlateMode; rawResponse: number; synthWeight: number }>();
+  const addContribution = (mode: ChladniPlateMode, rawAdd: number, synthAdd: number) => {
+    const existing = modeById.get(mode.id);
+    if (existing) {
+      existing.rawResponse += rawAdd;
+      existing.synthWeight += synthAdd;
+    } else {
+      modeById.set(mode.id, { mode, rawResponse: rawAdd, synthWeight: synthAdd });
+    }
+  };
 
-    for (let tIdx = 0; tIdx < activeTones.length; tIdx++) {
-      const { fEff, amp } = activeTones[tIdx];
-      const fEff2 = fEff * fEff;
-      const dampTerm = safeGamma * fEff * fMn;
-      const diffTerm = fEff2 - fMn2;
-      const denom = Math.hypot(diffTerm, dampTerm);
-      const lor = denom > 1e-9 ? dampTerm / denom : 1.0;
+  let weightedSharpness = 0;
+  let totalAmp = 0;
+  let maxRawPeak = 0;
 
-      if (lor > toneMaxLor[tIdx]) {
-        toneMaxLor[tIdx] = lor;
+  for (let tIdx = 0; tIdx < activeTones.length; tIdx++) {
+    const { fEff, amp } = activeTones[tIdx];
+    totalAmp += amp;
+
+    // 1. Evaluate exact Lorentzian response across every mode in the physical bank for this tone
+    let domMode = bank[0];
+    let domLor = -1;
+    const lors = new Float64Array(bank.length);
+
+    for (let mIdx = 0; mIdx < bank.length; mIdx++) {
+      const mode = bank[mIdx];
+      const lor = lorentzian(fEff, mode.eigenHz);
+      lors[mIdx] = lor;
+
+      // For Circle Plate, the dominant locked mode must be an azimuthal mode (m0 > 0) so we never
+      // collapse into featureless bullseye rings; axisymmetric J_0 is paired explicitly below.
+      const eligiblePrimary = geometry === 'square' || mode.p1 > 0;
+      if (eligiblePrimary) {
+        if (
+          lor > domLor + 1e-12 ||
+          (Math.abs(lor - domLor) <= 1e-12 &&
+            (mode.p1 > domMode.p1 || (mode.p1 === domMode.p1 && mode.eigenHz < domMode.eigenHz)))
+        ) {
+          domLor = lor;
+          domMode = mode;
+        }
       }
-      raw += amp * mode.coupling * lor;
     }
 
-    scored[mIdx] = { mode, rawResponse: raw };
+    const safeDomLor = Math.max(0, domLor);
+    weightedSharpness += amp * safeDomLor;
+    const domRaw = amp * safeDomLor;
+    if (domRaw > maxRawPeak) maxRawPeak = domRaw;
+
+    // Forced-vibration steady-state floor + high-Q Lorentzian peak ensures every tone in a
+    // multi-tone chord (e.g. 528 + 963 Hz) visibly excites its locked plate eigenmode simultaneously.
+    const lockedDrive = amp * (0.30 + 0.70 * safeDomLor);
+    addContribution(domMode, domRaw, lockedDrive);
+
+    if (geometry === 'circle') {
+      const m0 = domMode.p1;
+      const n0 = domMode.p2;
+      const beta = domMode.radialBeta;
+      const h2Amp = domMode.harmonic2Amp;
+
+      // 2a. Pair (m0, n0) with its mode-specific axisymmetric radial companion beta * J_0(k_0 * r):
+      //     - Star-Web (beta 0.00–0.08): crisp radiating spoke-and-ring Chladni plate
+      //     - Cellular (beta 0.18–0.28): arched nodal lattices
+      //     - Lotus    (beta 0.34–0.42): sacred curved flower-petal rosettes
+      if (beta > 0.005) {
+        const nRad = Math.max(2, Math.round(n0 + m0 * 0.42));
+        const matchedRadial: ChladniPlateMode = {
+          id: `circ-0-${nRad}`,
+          geometry: 'circle',
+          p1: 0,
+          p2: nRad,
+          sign: 1,
+          eigenHz: Number((CHLADNI_CIRCLE_C * Math.pow(2 * nRad, 2)).toFixed(4)),
+          coupling: beta,
+          radialBeta: 0,
+          harmonic2Amp: 0,
+          archetype: domMode.archetype,
+        };
+        addContribution(matchedRadial, domRaw * beta, lockedDrive * beta);
+      }
+
+      // 2b. For interlocking Cellular/Honeycomb modes, couple the exact 2*m0 harmonic overtone
+      //     (preserves strict D_m0 symmetry while weaving arched honeycomb cells across petals!)
+      if (h2Amp > 0.005) {
+        const m2 = m0 * 2;
+        const n2 = Math.max(1, Math.round(n0 * 0.72));
+        const harm2Mode: ChladniPlateMode = {
+          id: `circ-${m2}-${n2}-h2`,
+          geometry: 'circle',
+          p1: m2,
+          p2: n2,
+          sign: 1,
+          eigenHz: Number((CHLADNI_CIRCLE_C * Math.pow(m2 + 2 * n2, 2)).toFixed(4)),
+          coupling: h2Amp,
+          radialBeta: 0,
+          harmonic2Amp: 0,
+          archetype: domMode.archetype,
+        };
+        addContribution(harm2Mode, domRaw * h2Amp, lockedDrive * h2Amp);
+      }
+
+      // 2c. Allow ONLY harmonically compatible bank modes (m === m0 or m === 2 * m0) to co-resonate
+      //     when genuinely excited near this tone's frequency (strictly preserves D_m0 symmetry!).
+      for (let mIdx = 0; mIdx < bank.length; mIdx++) {
+        const cand = bank[mIdx];
+        if (cand.id === domMode.id || cand.p1 === 0) continue;
+        if (cand.p1 !== m0 && cand.p1 !== m0 * 2) continue;
+        const lor = lors[mIdx];
+        if (lor >= Math.max(0.14, safeDomLor * 0.42)) {
+          addContribution(cand, amp * cand.coupling * lor, amp * 0.42 * lor);
+        }
+      }
+    } else {
+      // 2c. Square Plate: allow ONLY same-parity (sign === domMode.sign) close neighbors to
+      //     co-resonate when within the high-Q overlap zone (preserves exact 8-fold D_4 symmetry!).
+      for (let mIdx = 0; mIdx < bank.length; mIdx++) {
+        const cand = bank[mIdx];
+        if (cand.id === domMode.id) continue;
+        if (cand.sign !== domMode.sign) continue;
+        const lor = lors[mIdx];
+        if (lor >= Math.max(0.12, safeDomLor * 0.35)) {
+          const coDrive = amp * (0.30 + 0.70 * lor) * (lor / Math.max(1e-6, safeDomLor));
+          addContribution(cand, amp * lor, coDrive);
+        }
+      }
+    }
   }
 
-  // Sort descending by physical Lorentzian excitation (deterministic tie-break)
-  scored.sort((a, b) => {
-    const diff = b.rawResponse - a.rawResponse;
+  // Sort excited modes descending by synthWeight (deterministic tie-break)
+  const ranked = Array.from(modeById.values()).sort((a, b) => {
+    const diff = b.synthWeight - a.synthWeight;
     if (Math.abs(diff) > 1e-12) return diff;
-    if (b.mode.coupling !== a.mode.coupling) return b.mode.coupling - a.mode.coupling;
+    if (b.rawResponse !== a.rawResponse) return b.rawResponse - a.rawResponse;
     return a.mode.eigenHz - b.mode.eigenHz;
   });
 
-  const top4Raw = [scored[0], scored[1], scored[2], scored[3]];
+  // Pad to 4 slots cleanly with zero-weight fallback descriptors if fewer than 4 modes are excited
+  const fallbackMode = ranked[0]?.mode ?? bank[0];
+  while (ranked.length < 4) {
+    ranked.push({ mode: fallbackMode, rawResponse: 0, synthWeight: 0 });
+  }
+
+  const top4 = [ranked[0], ranked[1], ranked[2], ranked[3]];
   const rms = Math.hypot(
-    top4Raw[0].rawResponse,
-    top4Raw[1].rawResponse,
-    top4Raw[2].rawResponse,
-    top4Raw[3].rawResponse
+    top4[0].synthWeight,
+    top4[1].synthWeight,
+    top4[2].synthWeight,
+    top4[3].synthWeight
   );
 
   const uniformVec4s = new Float32Array(16);
-  const topModes = top4Raw.map((entry, idx) => {
-    const weight = rms > 1e-8 ? entry.rawResponse / rms : idx === 0 ? 1.0 : 0.0;
+  const topModes = top4.map((entry, idx) => {
+    const weight = rms > 1e-8 ? entry.synthWeight / rms : idx === 0 ? 1.0 : 0.0;
     const off = idx * 4;
     uniformVec4s[off] = entry.mode.p1;
     uniformVec4s[off + 1] = entry.mode.p2;
@@ -453,13 +611,10 @@ export function computeLorentzianPlateModes(
     };
   }) as [ExcitedChladniMode, ExcitedChladniMode, ExcitedChladniMode, ExcitedChladniMode];
 
-  let weightedSharpness = 0;
-  let totalAmp = 0;
-  for (let tIdx = 0; tIdx < activeTones.length; tIdx++) {
-    weightedSharpness += activeTones[tIdx].amp * toneMaxLor[tIdx];
-    totalAmp += activeTones[tIdx].amp;
-  }
-  const resonanceSharpness = Math.max(0, Math.min(1, totalAmp > 1e-6 ? weightedSharpness / totalAmp : 0));
+  const resonanceSharpness = Math.max(
+    0,
+    Math.min(1, totalAmp > 1e-6 ? weightedSharpness / totalAmp : 0)
+  );
 
   return {
     geometry,
@@ -467,6 +622,6 @@ export function computeLorentzianPlateModes(
     topModes,
     uniformVec4s,
     resonanceSharpness,
-    peakResponse: topModes[0].rawResponse,
+    peakResponse: Math.max(maxRawPeak, topModes[0].rawResponse),
   };
 }

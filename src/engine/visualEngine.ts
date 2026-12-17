@@ -387,9 +387,9 @@ float chladniBesselJ(float m, float x) {
   if (m < 0.5) {
     return cos(x - 0.7853982) / sqrt(1.0 + 0.36 * x);
   }
-  float env = pow(clamp(x / max(0.85, m * 0.82 + 0.45), 0.0, 1.0), min(m * 0.52, 2.1));
+  float env = pow(clamp(x / max(0.85, m * 0.62 + 0.45), 0.0, 1.0), min(m * 0.42, 1.65));
   float phase = x - m * 1.5707963 - 0.7853982;
-  return env * cos(phase) / sqrt(1.0 + 0.26 * x);
+  return env * cos(phase) / sqrt(1.0 + 0.24 * x);
 }
 
 // Evaluates the physical Kirchhoff-Love brass-plate displacement Psi(d) for plate coord d in [-0.46, 0.46]
@@ -509,7 +509,7 @@ void main() {
   // 1. Start from fixed uniform home seed (x0, y0) and run 5 quadratic-converging Newton projection
   //    steps onto the exact Lorentzian |Psi(p)| = 0 nodal contours: p -= (Psi / |grad Psi|^2) * grad Psi.
   vec2 targetPos = homePlatePos(id);
-  const float eps = 0.0022;
+  const float eps = 0.0014;
   for (int s = 0; s < 5; s++) {
     float f0 = evalChladniPsi(targetPos, uGeom);
     float fx = (evalChladniPsi(targetPos + vec2(eps, 0.0), uGeom)
@@ -518,7 +518,7 @@ void main() {
               - evalChladniPsi(targetPos - vec2(0.0, eps), uGeom)) / (2.0 * eps);
     vec2 grad = vec2(fx, fy);
     float g2 = dot(grad, grad) + 0.045;
-    vec2 stepVec = clamp((f0 * grad) / g2, vec2(-0.075), vec2(0.075));
+    vec2 stepVec = clamp((f0 * grad) / g2, vec2(-0.055), vec2(0.055));
     targetPos -= stepVec * 0.85;
 
     // Soft interior keep-in (zero rim clumping!)
@@ -541,8 +541,8 @@ void main() {
   vec2 pos = mix(prevPos, targetPos, 0.14);
   float localPsi = abs(evalChladniPsi(pos, uGeom));
   vec2 rnd = hash22(vec2(id * 613.7 + uSeed * 19.3, uSeed * 43.1 + pos.x * 137.0 + pos.y * 89.0)) * 2.0 - 1.0;
-  float offResJitter = (1.0 - clamp(uResonanceSharpness, 0.0, 1.0)) * 0.0018;
-  float shimmerAmp = 0.00020 + offResJitter + 0.0036 * smoothstep(0.08, 0.65, localPsi) + uAgitation * 0.010;
+  float offResJitter = (1.0 - clamp(uResonanceSharpness, 0.0, 1.0)) * 0.0012;
+  float shimmerAmp = 0.00018 + offResJitter + 0.0034 * smoothstep(0.08, 0.65, localPsi) + uAgitation * 0.010;
   pos += rnd * shimmerAmp;
 
   if (uGeom == 0) {
@@ -1305,14 +1305,15 @@ void main() {
     float grainFine = hash21(floor(dishUv * 768.0) + vec2(3.7, 9.1));
     float grainUltra = hash21(floor(dishUv * 1400.0) + vec2(17.3, 5.4));
     float sandTex = 0.78 + 0.34 * (grainFine * 0.58 + grainUltra * 0.42);
-    float edgeScatter = (grainFine - 0.5) * mix(1.95, 1.45, uResonanceSharpness);
+    float edgeScatter = (grainFine - 0.5) * mix(1.65, 1.32, uResonanceSharpness);
 
     // Right on a true brass-plate eigenfrequency (uResonanceSharpness ~ 1), ribbons tighten razor-sharp;
-    // between resonances, lines broaden slightly with gentle multi-mode interference shimmer.
-    float ribbonOuter = mix(5.35, 4.35, uResonanceSharpness);
-    float coreGain    = mix(0.76, 0.96, uResonanceSharpness);
-    float powderRibbon = (1.0 - smoothstep(1.05, ribbonOuter, distPx + edgeScatter)) * rimKeepIn * pinKeepOut;
-    float powderCore   = (1.0 - smoothstep(0.0, 2.05, distPx)) * coreGain * rimKeepIn * pinKeepOut;
+    // at extreme 5x–6x cathedral spatial densities, slim the ribbon cleanly so every delicate cell stays open!
+    float densitySlim = smoothstep(0.045, 0.24, fw);
+    float ribbonOuter = mix(4.65, 3.95, uResonanceSharpness) * mix(1.0, 0.68, densitySlim);
+    float coreGain    = mix(0.84, 0.98, uResonanceSharpness);
+    float powderRibbon = (1.0 - smoothstep(0.95, ribbonOuter, distPx + edgeScatter * mix(1.0, 0.72, densitySlim))) * rimKeepIn * pinKeepOut;
+    float powderCore   = (1.0 - smoothstep(0.0, mix(1.95, 1.35, densitySlim), distPx)) * coreGain * rimKeepIn * pinKeepOut;
     float powderHalo   = exp(-distPx * 0.36) * 0.14 * rimKeepIn * pinKeepOut;
 
     // Crisp warm ivory-white spine -> champagne-gold shoulder -> antique gold powder edges

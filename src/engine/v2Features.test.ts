@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { DEFAULT_SESSION_CONFIG, getEffectiveToneLayers, type SessionConfig } from '../data/presets';
 import {
   CHLADNI_CIRCLE_C,
+  CHLADNI_CIRCLE_RADIAL_BETA,
+  CHLADNI_PLATE_GAMMA,
   CHLADNI_SQUARE_C,
   CIRCLE_PLATE_MODES,
   SIGNATURE_FREQUENCIES,
@@ -129,9 +131,11 @@ describe('Satori Resonance v2 — Cymatic Eigenmodes & Resonance Lock', () => {
 });
 
 describe('Satori Resonance v2 — Kirchhoff-Love / Chladni Law Lorentzian Modal Synthesis', () => {
-  it('defines ~30 physical Square and Circle eigenmodes obeying Chladni Law exactly', () => {
-    expect(SQUARE_PLATE_MODES.length).toBeGreaterThanOrEqual(28);
-    expect(SQUARE_PLATE_MODES.length).toBeLessThanOrEqual(36);
+  it('defines extended Square (up to 12,14) and Circle (up to m=24, n=12) banks obeying Chladni Law', () => {
+    expect(SQUARE_PLATE_MODES.length).toBeGreaterThanOrEqual(36);
+    const maxSq = SQUARE_PLATE_MODES[SQUARE_PLATE_MODES.length - 1];
+    expect(maxSq.p1).toBeGreaterThanOrEqual(12);
+    expect(maxSq.p2).toBeGreaterThanOrEqual(14);
     for (const mode of SQUARE_PLATE_MODES) {
       expect(Number.isInteger(mode.p1)).toBe(true);
       expect(Number.isInteger(mode.p2)).toBe(true);
@@ -144,8 +148,10 @@ describe('Satori Resonance v2 — Kirchhoff-Love / Chladni Law Lorentzian Modal 
       }
     }
 
-    expect(CIRCLE_PLATE_MODES.length).toBeGreaterThanOrEqual(28);
-    expect(CIRCLE_PLATE_MODES.length).toBeLessThanOrEqual(36);
+    expect(CIRCLE_PLATE_MODES.length).toBeGreaterThanOrEqual(30);
+    const maxCirc = CIRCLE_PLATE_MODES[CIRCLE_PLATE_MODES.length - 1];
+    expect(maxCirc.p1).toBeGreaterThanOrEqual(24);
+    expect(maxCirc.p2).toBeGreaterThanOrEqual(12);
     for (const mode of CIRCLE_PLATE_MODES) {
       expect(Number.isInteger(mode.p1)).toBe(true);
       expect(Number.isInteger(mode.p2)).toBe(true);
@@ -156,14 +162,18 @@ describe('Satori Resonance v2 — Kirchhoff-Love / Chladni Law Lorentzian Modal 
     }
   });
 
-  it('peaks sharply at exact plate eigenfrequencies with RMS-normalized top-4 weights', () => {
-    // Square (3, 4) has exact eigenHz = 21.12 * (9 + 16) = 528.0 Hz
+  it('locks sharply at high Q (~95) with varied geometric coupling archetypes across signature frequencies', () => {
+    const qFactor = 1 / CHLADNI_PLATE_GAMMA;
+    expect(qFactor).toBeGreaterThan(80);
+    expect(qFactor).toBeLessThan(115);
+
+    // Square (3, 4) has exact eigenHz = 21.12 * (9 + 16) = 528.0 Hz -> locks cleanly as pure single mode
     const sq528 = computeLorentzianPlateModes('square', [{ hz: 528, amp: 1.0 }], 1.0);
     expect(sq528.topModes[0].mode.p1).toBe(3);
     expect(sq528.topModes[0].mode.p2).toBe(4);
     expect(sq528.peakResponse).toBeCloseTo(1.0, 5);
     expect(sq528.resonanceSharpness).toBeCloseTo(1.0, 5);
-    expect(sq528.topModes[0].weight).toBeGreaterThan(0.8);
+    expect(sq528.topModes[0].weight).toBeGreaterThan(0.98);
 
     // RMS weight normalization: sum(w^2) == 1.0 and uniformVec4s matches topModes
     const sqRmsSq = sq528.topModes.reduce((acc, m) => acc + m.weight * m.weight, 0);
@@ -173,38 +183,90 @@ describe('Satori Resonance v2 — Kirchhoff-Love / Chladni Law Lorentzian Modal 
     expect(sq528.uniformVec4s[1]).toBe(4);
     expect(sq528.uniformVec4s[3]).toBeCloseTo(sq528.topModes[0].weight, 5);
 
-    // Circle (6, 2) + (0, 5) have exact eigenHz = 5.28 * 10^2 = 528.0 Hz
+    // Circle signature frequencies span all 3 distinct coupling archetypes:
+    // - 639 Hz -> crisp radiating Star-Web (beta <= 0.08, no 2*m overtone)
+    const circ639 = computeLorentzianPlateModes('circle', [{ hz: 639, amp: 1.0 }], 1.0);
+    expect(circ639.topModes[0].mode.archetype).toBe('star-web');
+    expect(circ639.topModes[0].mode.radialBeta).toBeLessThanOrEqual(0.08);
+    expect(circ639.topModes[0].mode.harmonic2Amp).toBe(0);
+
+    // - 528 Hz & 963 Hz -> interlocking Cellular lattices (beta 0.18..0.28 + 2*m harmonic overtone)
     const circ528 = computeLorentzianPlateModes('circle', [{ hz: 528, amp: 1.0 }], 1.0);
-    expect(circ528.topModes[0].mode.p1).toBe(6);
-    expect(circ528.topModes[0].mode.p2).toBe(2);
-    expect(circ528.topModes[1].mode.p1).toBe(0);
-    expect(circ528.topModes[1].mode.p2).toBe(5);
-    expect(circ528.resonanceSharpness).toBeCloseTo(1.0, 5);
-    const circRmsSq = circ528.topModes.reduce((acc, m) => acc + m.weight * m.weight, 0);
-    expect(circRmsSq).toBeCloseTo(1.0, 5);
+    expect(circ528.topModes[0].mode.archetype).toBe('cellular');
+    expect(circ528.topModes[0].mode.radialBeta).toBeGreaterThanOrEqual(0.18);
+    expect(circ528.topModes[0].mode.radialBeta).toBeLessThanOrEqual(0.28);
+    expect(circ528.topModes[0].mode.harmonic2Amp).toBeGreaterThan(0.2);
+
+    const circ963 = computeLorentzianPlateModes('circle', [{ hz: 963, amp: 1.0 }], 1.0);
+    expect(circ963.topModes[0].mode.archetype).toBe('cellular');
+    expect(circ963.topModes[0].mode.p1).not.toBe(circ528.topModes[0].mode.p1);
+    // Strict harmonic compatibility: every excited mode for a single tone is m0, 2*m0, or 0
+    const m963 = circ963.topModes[0].mode.p1;
+    for (const entry of circ963.topModes) {
+      if (entry.weight > 0.001) {
+        expect(entry.mode.p1 === 0 || entry.mode.p1 === m963 || entry.mode.p1 === m963 * 2).toBe(true);
+      }
+    }
+
+    // - 174 Hz & 432 Hz -> Sacred Lotus rosettes (beta 0.34..0.42)
+    const circ432 = computeLorentzianPlateModes('circle', [{ hz: 432, amp: 1.0 }], 1.0);
+    expect(circ432.topModes[0].mode.archetype).toBe('lotus');
+    expect(circ432.topModes[0].mode.radialBeta).toBeGreaterThanOrEqual(0.34);
+    expect(circ432.topModes[0].mode.radialBeta).toBeLessThanOrEqual(0.42);
+    expect(CHLADNI_CIRCLE_RADIAL_BETA).toBeGreaterThanOrEqual(0.34);
   });
 
-  it('blends neighboring modes smoothly between resonances with lower resonance sharpness', () => {
-    // Midpoint between Square (2,4) at 422.4 Hz and (3,4) at 528.0 Hz -> 475 Hz
-    const sqMid = computeLorentzianPlateModes('square', [{ hz: 475, amp: 1.0 }], 1.0);
-    expect(sqMid.resonanceSharpness).toBeLessThan(0.35);
-    const sqPairIds = sqMid.topModes.slice(0, 2).map((m) => `${m.mode.p1},${m.mode.p2}`);
-    expect(sqPairIds).toContain('2,4');
-    expect(sqPairIds).toContain('3,4');
-    // Both neighbors carry meaningful weight (smooth interference blend, neither 0 nor 1)
-    expect(sqMid.topModes[0].weight).toBeGreaterThan(0.45);
-    expect(sqMid.topModes[1].weight).toBeGreaterThan(0.45);
+  it('produces distinct dominant modes across 432, 528, and 963 Hz at BOTH 1.0x and 6.0x (zero ceiling clamp)', () => {
+    for (const geom of ['circle', 'square'] as const) {
+      for (const scale of [1.0, 6.0]) {
+        const m174 = computeLorentzianPlateModes(geom, [{ hz: 174, amp: 1.0 }], scale);
+        const m432 = computeLorentzianPlateModes(geom, [{ hz: 432, amp: 1.0 }], scale);
+        const m528 = computeLorentzianPlateModes(geom, [{ hz: 528, amp: 1.0 }], scale);
+        const m639 = computeLorentzianPlateModes(geom, [{ hz: 639, amp: 1.0 }], scale);
+        const m963 = computeLorentzianPlateModes(geom, [{ hz: 963, amp: 1.0 }], scale);
 
-    // Midpoint between Circle p=9 (427.68 Hz) and p=10 (528.0 Hz) -> 478 Hz
-    const circMid = computeLorentzianPlateModes('circle', [{ hz: 478, amp: 1.0 }], 1.0);
-    expect(circMid.resonanceSharpness).toBeLessThan(0.35);
-    const circPs = circMid.topModes.slice(0, 4).map((m) => m.mode.p1 + 2 * m.mode.p2);
-    expect(circPs).toContain(9);
-    expect(circPs).toContain(10);
+        const ids = [
+          m174.topModes[0].mode.id,
+          m432.topModes[0].mode.id,
+          m528.topModes[0].mode.id,
+          m639.topModes[0].mode.id,
+          m963.topModes[0].mode.id,
+        ];
+        // All 5 frequencies must lock onto 5 completely distinct physical eigenmodes even at 6.0x!
+        expect(new Set(ids).size).toBe(5);
+        // Strictly monotonically increasing eigenfrequencies (zero ceiling clamp at 6.0x!)
+        expect(m174.topModes[0].mode.eigenHz).toBeLessThan(m432.topModes[0].mode.eigenHz);
+        expect(m432.topModes[0].mode.eigenHz).toBeLessThan(m528.topModes[0].mode.eigenHz);
+        expect(m528.topModes[0].mode.eigenHz).toBeLessThan(m639.topModes[0].mode.eigenHz);
+        expect(m639.topModes[0].mode.eigenHz).toBeLessThan(m963.topModes[0].mode.eigenHz);
+      }
+    }
+  });
+
+  it('drops resonance sharpness between high-Q eigenfrequencies and only co-resonates same-symmetry neighbors', () => {
+    // Midpoint between same-parity Square (1,4,+1) at 359.04 Hz and (3,3,+1) at 380.16 Hz -> 369.5 Hz
+    const sqSameParityMid = computeLorentzianPlateModes('square', [{ hz: 369.5, amp: 1.0 }], 1.0);
+    expect(sqSameParityMid.resonanceSharpness).toBeLessThan(0.25);
+    const activeSq = sqSameParityMid.topModes.filter((m) => m.weight > 0.01);
+    expect(activeSq.length).toBeGreaterThanOrEqual(2);
+    const domSign = activeSq[0].mode.sign;
+    for (const entry of activeSq) {
+      expect(entry.mode.sign).toBe(domSign);
+    }
+
+    // Midpoint between Circle p=13 (459.68 Hz) and p=14 (533.12 Hz) -> 496 Hz
+    const circMid = computeLorentzianPlateModes('circle', [{ hz: 496, amp: 1.0 }], 1.0);
+    expect(circMid.resonanceSharpness).toBeLessThan(0.20);
+    const domM = circMid.topModes[0].mode.p1;
+    for (const entry of circMid.topModes) {
+      if (entry.weight > 0.001) {
+        expect(entry.mode.p1 === 0 || entry.mode.p1 === domM || entry.mode.p1 === domM * 2).toBe(true);
+      }
+    }
   });
 
   it('simultaneously excites distinct physical plate modes for multi-tone chords and scales across plateScale', () => {
-    // 528 Hz + 963 Hz chord on Square plate -> simultaneously excites ~528 Hz (3,4) AND ~950 Hz (3,6)
+    // 528 Hz + 963 Hz chord on Square plate -> simultaneously excites (3,4) AND (3,6)
     const sqChord = computeLorentzianPlateModes(
       'square',
       [
@@ -213,27 +275,29 @@ describe('Satori Resonance v2 — Kirchhoff-Love / Chladni Law Lorentzian Modal 
       ],
       1.0
     );
-    const sqTopIds = sqChord.topModes.map((m) => `${m.mode.p1},${m.mode.p2}`);
+    const sqTopIds = sqChord.topModes.filter((m) => m.weight > 0.1).map((m) => `${m.mode.p1},${m.mode.p2}`);
     expect(sqTopIds).toContain('3,4');
     expect(sqTopIds).toContain('3,6');
 
-    // 528 Hz + 892 Hz chord on Circle plate -> simultaneously excites p=10 (6,2) AND p=13 (9,2)
+    // 528 Hz + 963 Hz chord on Circle plate -> simultaneously excites p=14 (6,4) AND p=19 (11,4)
     const circChord = computeLorentzianPlateModes(
       'circle',
       [
         { hz: 528, amp: 0.75 },
-        { hz: 892.32, amp: 0.75 },
+        { hz: 963, amp: 0.75 },
       ],
       1.0
     );
-    const circTopIds = circChord.topModes.map((m) => `${m.mode.p1},${m.mode.p2}`);
-    expect(circTopIds).toContain('6,2');
-    expect(circTopIds).toContain('9,2');
+    const circTopIds = circChord.topModes
+      .filter((m) => m.weight > 0.1)
+      .map((m) => `${m.mode.p1},${m.mode.p2}`);
+    expect(circTopIds).toContain('6,4');
+    expect(circTopIds).toContain('11,4');
 
-    // Sweeping plateScale from 0.5x -> 1.0x -> 5.0x excites monotonically higher eigenfrequencies
+    // Sweeping plateScale from 0.5x -> 1.0x -> 6.0x excites monotonically higher eigenfrequencies
     const lowScale = computeLorentzianPlateModes('circle', [{ hz: 528, amp: 1.0 }], 0.5);
     const midScale = computeLorentzianPlateModes('circle', [{ hz: 528, amp: 1.0 }], 1.0);
-    const highScale = computeLorentzianPlateModes('circle', [{ hz: 528, amp: 1.0 }], 5.0);
+    const highScale = computeLorentzianPlateModes('circle', [{ hz: 528, amp: 1.0 }], 6.0);
     expect(lowScale.topModes[0].mode.eigenHz).toBeLessThan(midScale.topModes[0].mode.eigenHz);
     expect(midScale.topModes[0].mode.eigenHz).toBeLessThan(highScale.topModes[0].mode.eigenHz);
   });
