@@ -1,11 +1,25 @@
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_SESSION_CONFIG, getEffectiveToneLayers, type SessionConfig } from '../data/presets';
+import { DEFAULT_DRAWER_STATES } from '../components/MeditationPlayerTab';
+import {
+  DEFAULT_SESSION_CONFIG,
+  evaluateAutoLightJourney,
+  getEffectiveToneLayers,
+  type SessionConfig,
+} from '../data/presets';
+import {
+  DC_BLOCKER_HZ,
+  MASTER_LIMITER_THRESHOLD_DB,
+  MAX_FX_FEEDBACK,
+  resolveSuiteResumeCursor,
+} from './audioEngine';
 import {
   CHLADNI_CIRCLE_C,
   CHLADNI_CIRCLE_RADIAL_BETA,
+  CHLADNI_MORPH_DURATION_SEC,
   CHLADNI_PLATE_GAMMA,
   CHLADNI_SQUARE_C,
   CIRCLE_PLATE_MODES,
+  ChladniModeMorpher,
   SIGNATURE_FREQUENCIES,
   SQUARE_PLATE_MODES,
   WAVE_GRID_SIZE,
@@ -374,6 +388,21 @@ describe('Satori Resonance v2 — Multi-Tone Persistence & #preset= Codec Round-
     expect(decodedQuantum!.cymaticGeometry).toBe('circle');
     expect(decodedQuantum!.cymaticScale).toBeCloseTo(4.8, 2);
     expect(decodedQuantum!.cymaticAutoScale).toBe(true);
+
+    // Also verify v2.1 Pure Polar + Copper/Gold plate finish + autoLightJourney round-trip cleanly
+    const v21Hash = encodePresetHash({
+      ...multiToneConfig,
+      visualMode: 'cymatic',
+      cymaticMedium: 'sand',
+      cymaticGeometry: 'polar',
+      cymaticPlateFinish: 'copper-gold',
+      autoLightJourney: false,
+    });
+    const decodedV21 = decodePresetHash(v21Hash);
+    expect(decodedV21).not.toBeNull();
+    expect(decodedV21!.cymaticGeometry).toBe('polar');
+    expect(decodedV21!.cymaticPlateFinish).toBe('copper-gold');
+    expect(decodedV21!.autoLightJourney).toBe(false);
   });
 
   it('normalizes legacy single-tone saved presets without toneLayers cleanly', () => {
@@ -387,5 +416,146 @@ describe('Satori Resonance v2 — Multi-Tone Persistence & #preset= Codec Round-
     expect(normalized[0].hz).toBe(432);
     expect(normalized[0].enabled).toBe(true);
     expect(normalized[0].level).toBe(1);
+  });
+});
+
+describe('Satori Resonance v2.1 — Audio Cursor, Auto Light Journey, Pure Polar & Clean Launch', () => {
+  it('preserves exact movementIndex and movementOffsetSec on Pause/Resume and resets on Reset or track change', () => {
+    const pausedCursor = {
+      trackId: 'suite-celestial-temple',
+      movementIndex: 2,
+      movementOffsetSec: 114.65,
+      elapsedSessionSec: 632.4,
+    };
+
+    // Resume on same suite (startOffsetSec > 0): preserves exact movement & sub-second offset!
+    const resumed = resolveSuiteResumeCursor(pausedCursor, 'suite-celestial-temple', 632.4);
+    expect(resumed.trackId).toBe('suite-celestial-temple');
+    expect(resumed.movementIndex).toBe(2);
+    expect(resumed.movementOffsetSec).toBeCloseTo(114.65, 5);
+    expect(resumed.elapsedSessionSec).toBeCloseTo(632.4, 5);
+
+    // Reset (startOffsetSec === 0): resets back to Movement 1 / 0:00
+    const reset = resolveSuiteResumeCursor(pausedCursor, 'suite-celestial-temple', 0);
+    expect(reset.movementIndex).toBe(0);
+    expect(reset.movementOffsetSec).toBe(0);
+    expect(reset.elapsedSessionSec).toBe(0);
+
+    // Switching to a different suite/session: resets back to Movement 1 / 0:00
+    const switched = resolveSuiteResumeCursor(pausedCursor, 'suite-obsidian-drift', 632.4);
+    expect(switched.trackId).toBe('suite-obsidian-drift');
+    expect(switched.movementIndex).toBe(0);
+    expect(switched.movementOffsetSec).toBe(0);
+
+    // Verify clean audio mastering safety constants
+    expect(DC_BLOCKER_HZ).toBe(30);
+    expect(MAX_FX_FEEDBACK).toBeLessThanOrEqual(0.35);
+    expect(MASTER_LIMITER_THRESHOLD_DB).toBe(-1);
+  });
+
+  it('progresses Auto Light Journey smoothly through Ramp-In -> Hold -> Return stages', () => {
+    const curve = { startHz: 12, targetHz: 6, returnHz: 10.5, rampInPct: 20, holdPct: 60, rampOutPct: 20 };
+
+    // Ramp-In starts in warm amber/gold (~38°)
+    const rampStart = evaluateAutoLightJourney(curve, 0.0, {
+      brainwaveState: 'theta',
+      timeSec: 0,
+    });
+    expect(rampStart.stage).toBe('ramp-in');
+    expect(rampStart.hueDeg).toBeGreaterThan(20);
+    expect(rampStart.hueDeg).toBeLessThan(60);
+
+    // Hold shifts into deep resonant violet/emerald sanctuary hues
+    const holdMid = evaluateAutoLightJourney(curve, 0.5, {
+      brainwaveState: 'theta',
+      timeSec: 120,
+    });
+    expect(holdMid.stage).toBe('hold');
+    expect(holdMid.hueDeg).toBeGreaterThan(140);
+    expect(holdMid.hueDeg).toBeLessThan(300);
+
+    // Return shifts toward warm sunrise/awakening with lifted luminance
+    const retEnd = evaluateAutoLightJourney(curve, 0.98, {
+      brainwaveState: 'theta',
+      timeSec: 600,
+    });
+    expect(retEnd.stage).toBe('return');
+    expect(retEnd.luminance01).toBeGreaterThan(0.9);
+
+    // Delta/Sleep gently dims luminance during Sleep Fade return
+    const deltaHold = evaluateAutoLightJourney(curve, 0.5, { brainwaveState: 'delta', timeSec: 100 });
+    const deltaFade = evaluateAutoLightJourney(curve, 0.98, { brainwaveState: 'delta', timeSec: 600 });
+    expect(deltaFade.stageLabel).toBe('Sleep Fade');
+    expect(deltaFade.luminance01).toBeLessThan(deltaHold.luminance01);
+  });
+
+  it('defaults all 4 accordion drawers to collapsed on initial launch and locks Pure Polar to pure J_m*cos(m*theta)', () => {
+    expect(DEFAULT_DRAWER_STATES).toEqual({
+      library: false,
+      audioBed: false,
+      builder: false,
+      studio: false,
+    });
+
+    // Pure Polar at 528 Hz & 639 Hz must lock onto a single pure azimuthal mode (zero J_0 / 2*m blend)
+    const polar528 = computeLorentzianPlateModes('polar', [{ hz: 528, amp: 1.0 }], 1.0);
+    expect(polar528.topModes[0].mode.p1).toBeGreaterThan(0);
+    expect(polar528.topModes[0].weight).toBeCloseTo(1.0, 5);
+    expect(polar528.topModes[1].weight).toBe(0);
+
+    const polar639 = computeLorentzianPlateModes('polar', [{ hz: 639, amp: 1.0 }], 1.0);
+    expect(polar639.topModes[0].mode.p1).not.toBe(polar528.topModes[0].mode.p1);
+    expect(polar639.topModes[0].weight).toBeCloseTo(1.0, 5);
+  });
+
+  it('smoothly crossfades Chladni eigenmodes over ~1.45s with bell-curve sin(PI*morphT) agitation and zero 1-frame snap', () => {
+    const morpher = new ChladniModeMorpher(CHLADNI_MORPH_DURATION_SEC);
+    const m528 = computeLorentzianPlateModes('circle', [{ hz: 528, amp: 1.0 }], 1.0);
+    const m639 = computeLorentzianPlateModes('circle', [{ hz: 639, amp: 1.0 }], 1.0);
+    const m963 = computeLorentzianPlateModes('circle', [{ hz: 963, amp: 1.0 }], 1.0);
+
+    // Initial lock: settled immediately with zero morph agitation
+    const s0 = morpher.update(m528, 0.016);
+    expect(s0.morphT).toBe(1);
+    expect(s0.isMorphing).toBe(false);
+    expect(s0.morphAgitation).toBeCloseTo(0, 5);
+    expect(s0.nextModes[0]).toBe(m528.uniformVec4s[0]);
+
+    // Transition to 639 Hz: launches smooth crossfade (does NOT snap in 1 frame!)
+    const sStart = morpher.update(m639, 0.016);
+    expect(sStart.isMorphing).toBe(true);
+    expect(sStart.morphT).toBeGreaterThan(0);
+    expect(sStart.morphT).toBeLessThan(0.05);
+    expect(sStart.prevModes[0]).toBe(m528.uniformVec4s[0]);
+    expect(sStart.nextModes[0]).toBe(m639.uniformVec4s[0]);
+
+    // Step to mid-transition (~0.725s): bell-curve sin(PI * morphT) peaks near 1.0!
+    let mid = sStart;
+    for (let i = 0; i < 44; i++) {
+      mid = morpher.update(m639, 0.016);
+    }
+    expect(mid.morphT).toBeGreaterThan(0.45);
+    expect(mid.morphT).toBeLessThan(0.55);
+    expect(mid.morphAgitation).toBeGreaterThan(0.97);
+
+    // Rapid change to 963 Hz mid-morph queues cleanly instead of popping mid-air
+    const queuedFrame = morpher.update(m963, 0.016);
+    expect(queuedFrame.nextModes[0]).toBe(m639.uniformVec4s[0]);
+
+    // Finish first morph -> automatically launches queued 639 -> 963 transition cleanly
+    let after = queuedFrame;
+    for (let i = 0; i < 48; i++) {
+      after = morpher.update(m963, 0.016);
+    }
+    expect(after.prevModes[0]).toBe(m639.uniformVec4s[0]);
+    expect(after.nextModes[0]).toBe(m963.uniformVec4s[0]);
+
+    // Finish second morph -> settles at morphT = 1.0, morphAgitation = 0
+    for (let i = 0; i < 100; i++) {
+      after = morpher.update(m963, 0.016);
+    }
+    expect(after.morphT).toBe(1);
+    expect(after.isMorphing).toBe(false);
+    expect(after.morphAgitation).toBeCloseTo(0, 5);
   });
 });

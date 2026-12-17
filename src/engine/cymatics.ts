@@ -379,7 +379,7 @@ export interface ExcitedChladniMode {
 }
 
 export interface LorentzianPlateResult {
-  geometry: 'circle' | 'square';
+  geometry: 'circle' | 'polar' | 'square';
   effectiveHz: number[];
   /** Top 4 physically excited modes, RMS-normalized so sum(weight^2) == 1. */
   topModes: [ExcitedChladniMode, ExcitedChladniMode, ExcitedChladniMode, ExcitedChladniMode];
@@ -417,12 +417,14 @@ export function plateScaleToFreqMultiplier(plateScale = 1.0): number {
  * - Multi-tone chords (e.g. 528 + 963 Hz) excite each tone's dominant mode simultaneously.
  */
 export function computeLorentzianPlateModes(
-  geometry: 'circle' | 'square',
+  geometry: 'circle' | 'polar' | 'square',
   tones: ReadonlyArray<{ hz: number; amp: number }>,
   plateScale = 1.0,
   gamma = CHLADNI_PLATE_GAMMA
 ): LorentzianPlateResult {
-  const bank = geometry === 'square' ? SQUARE_PLATE_MODES : CIRCLE_PLATE_MODES;
+  const isSquare = geometry === 'square';
+  const isPurePolar = geometry === 'polar';
+  const bank = isSquare ? SQUARE_PLATE_MODES : CIRCLE_PLATE_MODES;
   const safeGamma = Math.max(0.002, Math.min(0.5, Number.isFinite(gamma) ? gamma : CHLADNI_PLATE_GAMMA));
   const scaleMul = plateScaleToFreqMultiplier(plateScale);
 
@@ -475,9 +477,9 @@ export function computeLorentzianPlateModes(
       const lor = lorentzian(fEff, mode.eigenHz);
       lors[mIdx] = lor;
 
-      // For Circle Plate, the dominant locked mode must be an azimuthal mode (m0 > 0) so we never
+      // For Circle / Pure Polar Plate, the dominant locked mode must be an azimuthal mode (m0 > 0) so we never
       // collapse into featureless bullseye rings; axisymmetric J_0 is paired explicitly below.
-      const eligiblePrimary = geometry === 'square' || mode.p1 > 0;
+      const eligiblePrimary = isSquare || mode.p1 > 0;
       if (eligiblePrimary) {
         if (
           lor > domLor + 1e-12 ||
@@ -500,11 +502,12 @@ export function computeLorentzianPlateModes(
     const lockedDrive = amp * (0.30 + 0.70 * safeDomLor);
     addContribution(domMode, domRaw, lockedDrive);
 
-    if (geometry === 'circle') {
+    if (!isSquare) {
       const m0 = domMode.p1;
       const n0 = domMode.p2;
-      const beta = domMode.radialBeta;
-      const h2Amp = domMode.harmonic2Amp;
+      // Pure Polar locks onto 100% pure J_m(k*r) * cos(m*theta) radiating rings-and-spokes (beta = 0, h2 = 0)
+      const beta = isPurePolar ? 0 : domMode.radialBeta;
+      const h2Amp = isPurePolar ? 0 : domMode.harmonic2Amp;
 
       // 2a. Pair (m0, n0) with its mode-specific axisymmetric radial companion beta * J_0(k_0 * r):
       //     - Star-Web (beta 0.00–0.08): crisp radiating spoke-and-ring Chladni plate
@@ -549,13 +552,15 @@ export function computeLorentzianPlateModes(
 
       // 2c. Allow ONLY harmonically compatible bank modes (m === m0 or m === 2 * m0) to co-resonate
       //     when genuinely excited near this tone's frequency (strictly preserves D_m0 symmetry!).
-      for (let mIdx = 0; mIdx < bank.length; mIdx++) {
-        const cand = bank[mIdx];
-        if (cand.id === domMode.id || cand.p1 === 0) continue;
-        if (cand.p1 !== m0 && cand.p1 !== m0 * 2) continue;
-        const lor = lors[mIdx];
-        if (lor >= Math.max(0.14, safeDomLor * 0.42)) {
-          addContribution(cand, amp * cand.coupling * lor, amp * 0.42 * lor);
+      if (!isPurePolar) {
+        for (let mIdx = 0; mIdx < bank.length; mIdx++) {
+          const cand = bank[mIdx];
+          if (cand.id === domMode.id || cand.p1 === 0) continue;
+          if (cand.p1 !== m0 && cand.p1 !== m0 * 2) continue;
+          const lor = lors[mIdx];
+          if (lor >= Math.max(0.14, safeDomLor * 0.42)) {
+            addContribution(cand, amp * cand.coupling * lor, amp * 0.42 * lor);
+          }
         }
       }
     } else {
@@ -624,4 +629,164 @@ export function computeLorentzianPlateModes(
     resonanceSharpness,
     peakResponse: Math.max(maxRawPeak, topModes[0].rawResponse),
   };
+}
+
+/** Smooth Chladni eigenmode crossfade duration in seconds (~1.45s organic sand migration). */
+export const CHLADNI_MORPH_DURATION_SEC = 1.45;
+
+export interface ChladniMorphSnapshot {
+  prevModes: Float32Array;
+  nextModes: Float32Array;
+  /** Raw normalized progress 0..1 across the active morph. */
+  morphT: number;
+  /** Smoothstepped 0..1 blend weight for Z = mix(Z_prev, Z_next, smoothT). */
+  smoothT: number;
+  /** Bell-curve mid-transition acoustic agitation: sin(PI * morphT) in [0..1]. */
+  morphAgitation: number;
+  /** Smoothly interpolated resonance sharpness across prev -> next. */
+  resonanceSharpness: number;
+  /** True while a crossfade morph is actively running (0 < morphT < 1). */
+  isMorphing: boolean;
+}
+
+function buildModalSignature(modal: LorentzianPlateResult): string {
+  const parts: string[] = [modal.geometry];
+  for (let i = 0; i < 4; i++) {
+    const entry = modal.topModes[i];
+    if (entry && entry.weight > 0.015) {
+      parts.push(`${entry.mode.p1}:${entry.mode.p2}:${entry.mode.sign}`);
+    }
+  }
+  return parts.join('|');
+}
+
+/**
+ * Stateful zero-snap eigenmode morpher for Chladni Sand.
+ * Keeps both previous (`uPrevModes`) and target (`uNextModes`) standing-wave descriptors and
+ * smoothly interpolates over ~1.45s with bell-curve mid-transition acoustic agitation
+ * `sin(PI * morphT)`, queueing rapid scale/frequency changes so patterns never pop in 1 frame.
+ */
+export class ChladniModeMorpher {
+  private prevModes = new Float32Array(16);
+  private nextModes = new Float32Array(16);
+  private prevSharpness = 1.0;
+  private nextSharpness = 1.0;
+  private nextSig = '';
+  private initialized = false;
+  private morphT = 1.0;
+  private durationSec: number;
+  private pendingModal: LorentzianPlateResult | null = null;
+  private pendingSig = '';
+
+  constructor(durationSec = CHLADNI_MORPH_DURATION_SEC) {
+    this.durationSec = Math.max(0.25, durationSec);
+  }
+
+  public reset(): void {
+    this.initialized = false;
+    this.nextSig = '';
+    this.morphT = 1.0;
+    this.pendingModal = null;
+    this.pendingSig = '';
+  }
+
+  public update(modal: LorentzianPlateResult, dtSec: number): ChladniMorphSnapshot {
+    const sig = buildModalSignature(modal);
+    const safeDt = Math.max(0, Math.min(0.1, Number.isFinite(dtSec) ? dtSec : 0.016));
+
+    if (!this.initialized) {
+      this.prevModes.set(modal.uniformVec4s);
+      this.nextModes.set(modal.uniformVec4s);
+      this.prevSharpness = modal.resonanceSharpness;
+      this.nextSharpness = modal.resonanceSharpness;
+      this.nextSig = sig;
+      this.morphT = 1.0;
+      this.initialized = true;
+      return this.snapshot();
+    }
+
+    // Geometry switch (e.g. Circle <-> Square): snap cleanly to avoid mixing polar & cartesian fields
+    const prevGeom = this.nextSig.split('|')[0];
+    if (prevGeom && prevGeom !== modal.geometry) {
+      this.prevModes.set(modal.uniformVec4s);
+      this.nextModes.set(modal.uniformVec4s);
+      this.prevSharpness = modal.resonanceSharpness;
+      this.nextSharpness = modal.resonanceSharpness;
+      this.nextSig = sig;
+      this.morphT = 1.0;
+      this.pendingModal = null;
+      this.pendingSig = '';
+      return this.snapshot();
+    }
+
+    if (sig === this.nextSig) {
+      // Same discrete eigenmode set: track subtle weight / sharpness changes continuously
+      this.nextModes.set(modal.uniformVec4s);
+      this.nextSharpness = modal.resonanceSharpness;
+      this.pendingModal = null;
+      this.pendingSig = '';
+      if (this.morphT >= 1.0) {
+        this.prevModes.set(this.nextModes);
+        this.prevSharpness = this.nextSharpness;
+      }
+    } else if (this.morphT >= 1.0) {
+      // Idle -> launch fresh 1.45s smooth eigenmode crossfade
+      this.prevModes.set(this.nextModes);
+      this.prevSharpness = this.nextSharpness;
+      this.nextModes.set(modal.uniformVec4s);
+      this.nextSharpness = modal.resonanceSharpness;
+      this.nextSig = sig;
+      this.morphT = 0.0;
+      this.pendingModal = null;
+      this.pendingSig = '';
+    } else if (this.morphT < 0.12) {
+      // Barely started morphing (smoothstep < 0.04): redirect target seamlessly with zero visible jump
+      this.nextModes.set(modal.uniformVec4s);
+      this.nextSharpness = modal.resonanceSharpness;
+      this.nextSig = sig;
+      this.pendingModal = null;
+      this.pendingSig = '';
+    } else {
+      // Mid-morph: queue latest target so current transition finishes fluidly before starting the next
+      this.pendingModal = modal;
+      this.pendingSig = sig;
+    }
+
+    if (this.morphT < 1.0) {
+      this.morphT = Math.min(1.0, this.morphT + safeDt / this.durationSec);
+      if (this.morphT >= 1.0) {
+        this.prevModes.set(this.nextModes);
+        this.prevSharpness = this.nextSharpness;
+        if (this.pendingModal && this.pendingSig !== this.nextSig) {
+          const queued = this.pendingModal;
+          const queuedSig = this.pendingSig;
+          this.pendingModal = null;
+          this.pendingSig = '';
+          this.nextModes.set(queued.uniformVec4s);
+          this.nextSharpness = queued.resonanceSharpness;
+          this.nextSig = queuedSig;
+          this.morphT = 0.0;
+        }
+      }
+    }
+
+    return this.snapshot();
+  }
+
+  private snapshot(): ChladniMorphSnapshot {
+    const t = Math.max(0, Math.min(1, this.morphT));
+    const smoothT = t * t * (3 - 2 * t);
+    const morphAgitation = Math.sin(Math.PI * t);
+    const resonanceSharpness =
+      this.prevSharpness + (this.nextSharpness - this.prevSharpness) * smoothT;
+    return {
+      prevModes: this.prevModes,
+      nextModes: this.nextModes,
+      morphT: t,
+      smoothT,
+      morphAgitation,
+      resonanceSharpness,
+      isMorphing: t > 0 && t < 1,
+    };
+  }
 }

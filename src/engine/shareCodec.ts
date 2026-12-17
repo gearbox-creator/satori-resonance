@@ -5,6 +5,7 @@ import {
   type BrainwaveStateId,
   type CymaticGeometry,
   type CymaticMedium,
+  type CymaticPlateFinish,
   type EntrainmentMode,
   type SacredGeometryForm,
   type SecondaryAtmosphereLayer,
@@ -41,6 +42,7 @@ interface CompactRecipeV1 {
   sg?: SacredGeometryForm;
   cm?: CymaticMedium;
   cg?: CymaticGeometry;
+  cpf?: CymaticPlateFinish;
   cr?: boolean;
   cs?: number;
   cas?: boolean;
@@ -50,6 +52,7 @@ interface CompactRecipeV1 {
   va: boolean;
   co?: number;
   hu: number;
+  alj?: boolean;
   pd: number;
 }
 
@@ -119,6 +122,9 @@ export function encodePresetHash(config: SessionConfig): string {
     sg: config.sacredGeometryForm,
     cm: config.cymaticMedium,
     cg: config.cymaticGeometry,
+    ...(config.cymaticPlateFinish && config.cymaticPlateFinish !== 'obsidian-brass'
+      ? { cpf: config.cymaticPlateFinish }
+      : {}),
     cr: config.cymaticMusicRipples,
     cs: Number((config.cymaticScale ?? 1.0).toFixed(2)),
     ...(config.cymaticAutoScale ? { cas: true } : {}),
@@ -128,6 +134,7 @@ export function encodePresetHash(config: SessionConfig): string {
     va: config.visualAutoMorph,
     ...(config.cymaticOverlay > 0.005 ? { co: Number(config.cymaticOverlay.toFixed(2)) } : {}),
     hu: Math.round(config.baseHue),
+    ...(config.autoLightJourney === false ? { alj: false } : {}),
     pd: Number(config.visualPulseDepth.toFixed(2)),
   };
 
@@ -206,7 +213,14 @@ export function decodePresetHash(hash: string): SessionConfig | null {
         raw.cm === 'quantum'
           ? raw.cm
           : DEFAULT_SESSION_CONFIG.cymaticMedium,
-      cymaticGeometry: raw.cg ?? DEFAULT_SESSION_CONFIG.cymaticGeometry,
+      cymaticGeometry:
+        raw.cg === 'circle' || raw.cg === 'polar' || raw.cg === 'square'
+          ? raw.cg
+          : DEFAULT_SESSION_CONFIG.cymaticGeometry,
+      cymaticPlateFinish:
+        raw.cpf === 'obsidian-brass' || raw.cpf === 'copper-gold'
+          ? raw.cpf
+          : DEFAULT_SESSION_CONFIG.cymaticPlateFinish,
       cymaticMusicRipples: typeof raw.cr === 'boolean' ? raw.cr : DEFAULT_SESSION_CONFIG.cymaticMusicRipples,
       cymaticScale:
         typeof raw.cs === 'number'
@@ -219,6 +233,7 @@ export function decodePresetHash(hash: string): SessionConfig | null {
       visualAutoMorph: Boolean(raw.va),
       cymaticOverlay: typeof raw.co === 'number' ? Math.max(0, Math.min(1, raw.co)) : 0,
       baseHue: typeof raw.hu === 'number' ? ((Math.round(raw.hu) % 360) + 360) % 360 : 184,
+      autoLightJourney: typeof raw.alj === 'boolean' ? raw.alj : DEFAULT_SESSION_CONFIG.autoLightJourney,
       visualPulseDepth: typeof raw.pd === 'number' ? Math.max(0, Math.min(1, raw.pd)) : 0.22,
     };
   } catch {

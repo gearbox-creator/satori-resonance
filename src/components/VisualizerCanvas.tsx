@@ -23,10 +23,12 @@ import {
 } from 'lucide-react';
 import {
   BREATH_PACER_MODES,
+  evaluateAutoLightJourney,
   type BreathPacerMode,
   type BreathPacerState,
   type CymaticGeometry,
   type CymaticMedium,
+  type CymaticPlateFinish,
   type SacredGeometryForm,
   type SessionConfig,
   type VisualFlowSpeed,
@@ -34,6 +36,7 @@ import {
   type VisualShaderMode,
 } from '../data/presets';
 import { sharedAudioEngine, type GroundingTelemetry } from '../engine/audioEngine';
+import { computeLorentzianPlateModes } from '../engine/cymatics';
 import {
   HolographicVisualEngine,
   SAFE_PULSE_THRESHOLD,
@@ -60,6 +63,7 @@ interface VisualizerCanvasProps {
         | 'sacredGeometryForm'
         | 'cymaticMedium'
         | 'cymaticGeometry'
+        | 'cymaticPlateFinish'
         | 'cymaticScale'
         | 'cymaticAutoScale'
         | 'cymaticMusicRipples'
@@ -165,7 +169,7 @@ const COLOR_PALETTES: Array<{ id: VisualPaletteId; label: string }> = [
 
 const AUTO_SCALE_MID = 2.525;
 const AUTO_SCALE_AMP = 1.675; // seamless cosine breathing between 0.85x and 4.20x
-const AUTO_SCALE_PERIOD_SEC = 100.0; // slow meditative ~100s cycle with calm peak dwell
+const AUTO_SCALE_PERIOD_SEC = 150.0; // calm meditative ~150s cycle with resonant lock dwell
 
 /** Smooth peak-dwelling wave shaping on c = cos(theta) in [-1, 1] (3.25x flatter near peaks). */
 function dwellCosShape(c: number): number {
@@ -208,7 +212,7 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
     wasEnabled: false,
     startTimeMs: 0,
     startRaw: 1.0,
-    phase0: Math.acos((AUTO_SCALE_MID - 1.0) / AUTO_SCALE_AMP),
+    phase: Math.acos((AUTO_SCALE_MID - 1.0) / AUTO_SCALE_AMP),
     currentScale: 1.0,
     lastUiSyncMs: 0,
   });
@@ -281,7 +285,22 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
           scatterSandNonce: scatterNonce,
         } = latestPropsRef.current;
         const telemetry = sharedAudioEngine.getPlaybackTelemetry(cfg);
-        const baseHue = ov?.hueDeg ?? cfg.baseHue;
+        let baseHue = ov?.hueDeg ?? cfg.baseHue;
+        let baseSat = ov?.saturation01 ?? 1.0;
+        let baseVal = ov?.value01 ?? 1.0;
+
+        if (!ov && cfg.autoLightJourney) {
+          const journey = evaluateAutoLightJourney(cfg.entrainmentCurve, telemetry.progress01, {
+            brainwaveState: cfg.brainwaveState,
+            timeSec: telemetry.isPlaying ? telemetry.elapsedSec : telemetry.audioCurrentTime,
+            breath01: telemetry.breath.value01,
+            breathActive: telemetry.breath.active && !telemetry.grounding.active,
+          });
+          baseHue = journey.hueDeg;
+          baseSat = journey.saturation01;
+          baseVal = journey.luminance01;
+        }
+
         let effectiveHue = baseHue;
         let effectivePulseDepth = cfg.visualPulseDepth;
 
@@ -335,13 +354,27 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
             as.startTimeMs = nowOrbMs;
             as.startRaw = manualScale;
             const norm = Math.max(-1, Math.min(1, (AUTO_SCALE_MID - manualScale) / AUTO_SCALE_AMP));
-            as.phase0 = Math.acos(invertDwellCosShape(norm));
+            as.phase = Math.acos(invertDwellCosShape(norm));
             as.currentScale = manualScale;
             as.lastUiSyncMs = 0;
           }
-          const elapsedSec = Math.max(0, (nowOrbMs - as.startTimeMs) / 1000);
-          const rawCos = Math.cos((Math.PI * 2 * elapsedSec) / AUTO_SCALE_PERIOD_SEC + as.phase0);
+
+          // Resonant lock dwell: in Chladni Sand, slow smoothly when locked onto a brass-plate
+          // eigenfrequency so each mandala dwells gracefully before gliding to the next mode.
+          let dwellSpeed = 1.0;
+          if (cfg.visualMode === 'cymatic' && (cfg.cymaticMedium ?? 'water') === 'sand') {
+            const liveModal = computeLorentzianPlateModes(
+              cfg.cymaticGeometry ?? 'circle',
+              [{ hz: toneHz[0], amp: 1.0 }],
+              as.currentScale
+            );
+            dwellSpeed = 1.0 - 0.72 * Math.pow(liveModal.resonanceSharpness, 1.45);
+          }
+
+          as.phase = (as.phase + ((Math.PI * 2) / AUTO_SCALE_PERIOD_SEC) * dtOrb * dwellSpeed) % (Math.PI * 2);
+          const rawCos = Math.cos(as.phase);
           const waveScale = AUTO_SCALE_MID - AUTO_SCALE_AMP * dwellCosShape(rawCos);
+          const elapsedSec = Math.max(0, (nowOrbMs - as.startTimeMs) / 1000);
           const entry = Math.min(1, elapsedSec / 2.0);
           const entryEase = 0.5 - 0.5 * Math.cos(Math.PI * entry);
           effectiveCymaticScale = as.startRaw + (waveScale - as.startRaw) * entryEase;
@@ -364,6 +397,7 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
           sacredForm: cfg.sacredGeometryForm,
           cymaticMedium: cfg.cymaticMedium ?? 'water',
           cymaticGeometry: cfg.cymaticGeometry ?? 'circle',
+          cymaticPlateFinish: cfg.cymaticPlateFinish ?? 'obsidian-brass',
           cymaticScale: effectiveCymaticScale,
           cymaticMusicRipples: cfg.cymaticMusicRipples !== false,
           musicRippleSample: telemetry.musicRippleSample,
@@ -377,10 +411,10 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
           cymaticOverlay: cfg.cymaticOverlay ?? 0,
           isFullscreen: fs,
           hueDeg: effectiveHue,
-          saturation01: ov?.saturation01 ?? 1.0,
+          saturation01: baseSat,
           value01: telemetry.grounding.active
-            ? Math.max(0.06, (ov?.value01 ?? 1.0) * (1 - Math.max(0, (telemetry.grounding.progress01 - 0.65) / 0.35)))
-            : ov?.value01 ?? 1.0,
+            ? Math.max(0.06, baseVal * (1 - Math.max(0, (telemetry.grounding.progress01 - 0.65) / 0.35)))
+            : baseVal,
           carrierHz: toneHz[0],
           toneHz,
           toneAmp,
@@ -729,9 +763,9 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
       {/* Embedded Chrome: Single Calm Primary Row + Collapsible "Customize Visuals" Drawer */}
       {!isFullscreen && (
         <div className="border-t border-slate-800/80 bg-[#0a0e18]/95 px-4 py-2.5">
-          {/* Single Primary Row: Swipeable on mobile (<640px), single line on desktop */}
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="no-scrollbar flex min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto sm:flex-wrap sm:overflow-visible">
+          {/* Clean Wrapped Visual Mode Pill Grid inside elevated card container (all 8 modes visible on mobile) */}
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1 rounded-xl border border-slate-700/60 bg-slate-900/55 p-1.5 shadow-inner">
               {VISUAL_MODES.map((m) => {
                 const active = config.visualMode === m.id;
                 return (
@@ -740,10 +774,10 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
                       type="button"
                       title={m.fullTitle}
                       onClick={() => onUpdateVisualConfig({ visualMode: m.id })}
-                      className={`shrink-0 rounded-full px-2.5 py-1 text-[11px] font-medium transition ${
+                      className={`min-h-[30px] shrink-0 rounded-full px-2.5 py-1 text-[11px] font-medium transition ${
                         active
                           ? 'bg-amber-400/20 text-amber-200 ring-1 ring-amber-400/50'
-                          : 'text-slate-400 hover:bg-slate-800/70 hover:text-slate-200'
+                          : 'border border-slate-800/80 bg-slate-950/60 text-slate-400 hover:border-slate-600 hover:text-slate-200 sm:border-transparent sm:bg-transparent'
                       }`}
                     >
                       {m.label}
@@ -858,32 +892,87 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
                   ))}
                 </div>
 
-                <div className="inline-flex items-center rounded-full border border-amber-400/25 bg-slate-950/75 p-0.5">
+                <div className="inline-flex flex-wrap items-center rounded-full border border-amber-400/25 bg-slate-950/75 p-0.5">
                   {(
-                    [
-                      { id: 'circle', label: 'Circle' },
-                      { id: 'square', label: 'Square' },
-                    ] as Array<{ id: CymaticGeometry; label: string }>
-                  ).map((g) => (
-                    <button
-                      key={g.id}
-                      type="button"
-                      onClick={() => onUpdateVisualConfig({ cymaticGeometry: g.id })}
-                      className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-0.5 font-medium transition ${
-                        (config.cymaticGeometry ?? 'circle') === g.id
-                          ? 'bg-amber-400/25 text-amber-100 ring-1 ring-amber-400/50'
-                          : 'text-slate-300 hover:text-white'
-                      }`}
-                    >
-                      {g.id === 'circle' ? (
-                        <Circle className="h-2.5 w-2.5" />
-                      ) : (
-                        <SquareIcon className="h-2.5 w-2.5" />
-                      )}
-                      {g.label}
-                    </button>
-                  ))}
+                    (config.cymaticMedium ?? 'water') === 'sand'
+                      ? [
+                          { id: 'circle', label: 'Circle' },
+                          { id: 'polar', label: 'Pure Polar' },
+                          { id: 'square', label: 'Square' },
+                        ]
+                      : [
+                          { id: 'circle', label: 'Circle' },
+                          { id: 'square', label: 'Square' },
+                        ]
+                  ).map((g) => {
+                    const currentGeom =
+                      (config.cymaticMedium ?? 'water') !== 'sand' && config.cymaticGeometry === 'polar'
+                        ? 'circle'
+                        : (config.cymaticGeometry ?? 'circle');
+                    return (
+                      <button
+                        key={g.id}
+                        type="button"
+                        onClick={() =>
+                          onUpdateVisualConfig({ cymaticGeometry: g.id as CymaticGeometry })
+                        }
+                        className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-0.5 font-medium transition ${
+                          currentGeom === g.id
+                            ? 'bg-amber-400/25 text-amber-100 ring-1 ring-amber-400/50'
+                            : 'text-slate-300 hover:text-white'
+                        }`}
+                      >
+                        {g.id === 'square' ? (
+                          <SquareIcon className="h-2.5 w-2.5" />
+                        ) : g.id === 'polar' ? (
+                          <Sun className="h-2.5 w-2.5" />
+                        ) : (
+                          <Circle className="h-2.5 w-2.5" />
+                        )}
+                        {g.label}
+                      </button>
+                    );
+                  })}
                 </div>
+
+                {(config.cymaticMedium ?? 'water') === 'sand' && (
+                  <div
+                    role="group"
+                    aria-label="Chladni Plate Finish"
+                    className="inline-flex items-center rounded-full border border-amber-500/30 bg-slate-950/75 p-0.5"
+                  >
+                    {(
+                      [
+                        { id: 'obsidian-brass', label: 'Obsidian Brass' },
+                        { id: 'copper-gold', label: 'Copper / Gold' },
+                      ] as Array<{ id: CymaticPlateFinish; label: string }>
+                    ).map((fin) => (
+                      <button
+                        key={fin.id}
+                        type="button"
+                        onClick={() => onUpdateVisualConfig({ cymaticPlateFinish: fin.id })}
+                        className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-0.5 font-medium transition ${
+                          (config.cymaticPlateFinish ?? 'obsidian-brass') === fin.id
+                            ? fin.id === 'copper-gold'
+                              ? 'bg-amber-500/30 text-amber-100 ring-1 ring-amber-400/60'
+                              : 'bg-slate-700/80 text-slate-100 ring-1 ring-amber-400/45'
+                            : 'text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        <span
+                          className="h-2 w-2 rounded-full"
+                          style={{
+                            background:
+                              fin.id === 'copper-gold'
+                                ? 'linear-gradient(135deg, #e8b872, #9d5c2b)'
+                                : 'linear-gradient(135deg, #1e293b, #d4a84e)',
+                          }}
+                        />
+                        {fin.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
 
                 <div
                   className="inline-flex items-center gap-1.5 rounded-full border border-slate-700/75 bg-slate-950/75 px-2.5 py-0.5 text-slate-300"

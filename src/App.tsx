@@ -338,6 +338,7 @@ export function App() {
     sharedAudioEngine.stop(true);
     setIsPlaying(false);
     setElapsedSec(0);
+    setActiveMovementIndex(0);
     setGrounding(INITIAL_GROUNDING);
   }, []);
 

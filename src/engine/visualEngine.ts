@@ -1,17 +1,19 @@
 import type {
   CymaticGeometry,
   CymaticMedium,
+  CymaticPlateFinish,
   SacredGeometryForm,
   VisualFlowSpeed,
   VisualPaletteId,
   VisualShaderMode,
 } from '../data/presets';
 import {
+  ChladniModeMorpher,
   WAVE_GRID_SIZE,
   WAVE_PDE_C2,
   computeLorentzianPlateModes,
   computeWaveSimOmega,
-  type LorentzianPlateResult,
+  type ChladniMorphSnapshot,
 } from './cymatics';
 
 export const SAFE_PULSE_THRESHOLD = 0.35;
@@ -21,7 +23,8 @@ export interface VisualRenderState {
   sacredForm: SacredGeometryForm;
   cymaticMedium: CymaticMedium;
   cymaticGeometry: CymaticGeometry;
-  cymaticScale: number;      // 0.5..2.5 virtual plate scale / zoom
+  cymaticPlateFinish: CymaticPlateFinish;
+  cymaticScale: number;      // 0.5..6.0 virtual plate scale / zoom
   cymaticMusicRipples: boolean;
   musicRippleSample: number;
   scatterSandNonce: number;
@@ -142,9 +145,13 @@ uniform float uBeatHz;
 uniform float uCymaticOverlay;
 uniform int   uCymaticMedium;
 uniform int   uCymaticGeom;
+uniform int   uPlateFinish;
 uniform float uCymaticScale;
 uniform float uMusicRipple;
-uniform vec4  uChladniModes[4];
+uniform vec4  uPrevModes[4];
+uniform vec4  uNextModes[4];
+uniform float uMorphT;
+uniform float uMorphAgitation;
 uniform float uResonanceSharpness;
 uniform int   uSimIsFloat;
 uniform float uWaveGridSize;
@@ -374,11 +381,10 @@ void main() {
 `;
 
 // ============================================================================
-// True Physical Kirchhoff-Love / Chladni's Law Lorentzian Modal Field
+// True Physical Kirchhoff-Love / Chladni's Law Lorentzian Modal Field (Smooth Crossfade)
 // Shared by the Chladni Sand Plate Powder Shader & 32,000-Grain Transform Feedback Pass
-// Square Plate: cos(n*pi*x)*cos(m*pi*y) + sign*cos(m*pi*x)*cos(n*pi*y)  [f_nm = C_sq*(n^2+m^2)]
-// Circle Plate: J_m(k_mn*r)*cos(m*theta)                               [f_mn = C_circ*(m+2n)^2]
-// Top 4 physically excited modes arrive via uChladniModes[4] = vec4(p1, p2, sign, rmsWeight)
+// Blends Z = mix(Z_prev, Z_next, smoothstep(0.0, 1.0, uMorphT)) across ~1.45s so patterns
+// transform fluidly during Auto Scale, manual scale drag, or frequency changes (zero snap!).
 // ============================================================================
 
 const CHLADNI_HIGH_Q_FIELD_GLSL = `
@@ -392,28 +398,23 @@ float chladniBesselJ(float m, float x) {
   return env * cos(phase) / sqrt(1.0 + 0.24 * x);
 }
 
-// Evaluates the physical Kirchhoff-Love brass-plate displacement Psi(d) for plate coord d in [-0.46, 0.46]
-// by superposing the top 4 Lorentzian-excited exact integer eigenmodes in uChladniModes[4].
-float evalChladniPsi(vec2 d, int geom) {
-  float t = uTime * uSpeed;
-  float beatMod = clamp(uBeatHz, 0.5, 18.0) * 0.045;
-
-  float rNorm = length(d) / 0.456;
-  float ang = atan(d.y, d.x);
-  vec2 sqXY = d / 0.440;
-
-  // Single coherent gentle plate-orientation drift preserves exact mirror/dihedral axes on Circle plate
-  float spin = t * (0.032 + beatMod * 0.16);
-  float breathe = sin(t * (0.28 + beatMod));
-
+float evalChladniModeSet(
+  vec4 modes[4],
+  int geom,
+  float rNorm,
+  float ang,
+  vec2 sqXY,
+  float spin,
+  float breathe
+) {
   float psi = 0.0;
   for (int k = 0; k < 4; k++) {
-    vec4 mode = uChladniModes[k];
+    vec4 mode = modes[k];
     float w = mode.w;
     if (w <= 0.002) continue;
 
-    if (geom == 0) {
-      // Exact seamless integer-m circular Chladni-Bessel eigenmode J_m(k_mn * r) * cos(m * theta)
+    if (geom != 1) {
+      // Exact seamless integer-m circular / Pure Polar Chladni-Bessel eigenmode J_m(k_mn * r) * cos(m * theta)
       float m = mode.x;
       float n = mode.y;
       float kRad = (n + 0.42 * m + 0.12) * PI;
@@ -431,6 +432,33 @@ float evalChladniPsi(vec2 d, int geom) {
       psi += w * psiM * 0.58;
     }
   }
+  return psi;
+}
+
+// Evaluates smoothly crossfaded Kirchhoff-Love brass-plate displacement Z = mix(Z_prev, Z_next, smoothstep(uMorphT))
+float evalChladniPsi(vec2 d, int geom) {
+  float t = uTime * uSpeed;
+  float beatMod = clamp(uBeatHz, 0.5, 18.0) * 0.045;
+
+  float rNorm = length(d) / 0.456;
+  float ang = atan(d.y, d.x);
+  vec2 sqXY = d / 0.440;
+
+  // Single coherent gentle plate-orientation drift preserves exact mirror/dihedral axes on Circle plate
+  float spin = t * (0.032 + beatMod * 0.16);
+  float breathe = sin(t * (0.28 + beatMod));
+
+  float blend = smoothstep(0.0, 1.0, clamp(uMorphT, 0.0, 1.0));
+  float psi;
+  if (blend <= 0.0005) {
+    psi = evalChladniModeSet(uPrevModes, geom, rNorm, ang, sqXY, spin, breathe);
+  } else if (blend >= 0.9995) {
+    psi = evalChladniModeSet(uNextModes, geom, rNorm, ang, sqXY, spin, breathe);
+  } else {
+    float zPrev = evalChladniModeSet(uPrevModes, geom, rNorm, ang, sqXY, spin, breathe);
+    float zNext = evalChladniModeSet(uNextModes, geom, rNorm, ang, sqXY, spin, breathe);
+    psi = mix(zPrev, zNext, blend);
+  }
 
   // Subtle living radial shimmer from live Music Ripples (preserves exact rotational & 4-way symmetry!)
   psi += uMusicRipple * 0.12 * cos(rNorm * 9.5 - t * 2.6);
@@ -440,8 +468,8 @@ float evalChladniPsi(vec2 d, int geom) {
 
 // ============================================================================
 // Lazy-Allocated 32,000-Grain Native-Resolution WebGL2 Chladni Sand Engine
-// Newton-projects every grain directly onto the exact Lorentzian |Psi(p)| = 0 curves
-// with smooth spring-glide and lively Scatter Sand bursts (zero wave FBO needed!).
+// Newton-projects every grain directly onto the smoothly morphed |Psi(p)| = 0 curves
+// with bell-curve mid-transition acoustic agitation and lively Scatter Sand bursts.
 // ============================================================================
 
 const SAND_GRAIN_COUNT = 32000;
@@ -451,15 +479,18 @@ precision highp float;
 
 layout(location = 0) in vec4 aGrain; // xy: rendered pos in [-0.45, 0.45], z: fixed grain id in [0,1], w: agitation
 
-uniform int   uGeom;               // 0 = Circle Plate, 1 = Square Plate
+uniform int   uGeom;               // 0 = Circle Plate, 1 = Square Plate, 2 = Pure Polar
 uniform float uTime;
 uniform float uSpeed;
 uniform float uBeatHz;
 uniform float uMusicRipple;
-uniform vec4  uChladniModes[4];    // Top 4 Lorentzian-excited modes: (p1, p2, sign, rmsWeight)
+uniform vec4  uPrevModes[4];       // Previous eigenmode set during smooth crossfade
+uniform vec4  uNextModes[4];       // Target eigenmode set during smooth crossfade
+uniform float uMorphT;             // 0..1 crossfade progress across ~1.45s
+uniform float uMorphAgitation;     // sin(PI * morphT) bell-curve mid-transition acoustic agitation
 uniform float uResonanceSharpness; // 0..1 (~1 on exact brass plate eigenfrequency)
 uniform int   uScatter;            // 1 = instant manual scatter kick all 32,000 grains
-uniform float uAgitation;          // 0..1 frequency-sweep / scale shake
+uniform float uAgitation;          // 0..1 manual frequency-sweep shake
 uniform float uSeed;
 
 out vec4 vOutGrain;
@@ -473,10 +504,10 @@ vec2 hash22(vec2 p) {
   return fract((p3.xx + p3.yz) * p3.zy);
 }
 
-// Fixed, uniform low-discrepancy home seed (x0, y0) per grain inside Circle or Square plate
+// Fixed, uniform low-discrepancy home seed (x0, y0) per grain inside Circle/Polar or Square plate
 vec2 homePlatePos(float id) {
   vec2 rnd = hash22(vec2(id * 917.31 + 1.73, id * 271.97 + 3.19));
-  if (uGeom == 0) {
+  if (uGeom != 1) {
     float r = sqrt(rnd.x) * 0.440;
     float ang = rnd.y * 6.28318530718;
     return vec2(cos(ang), sin(ang)) * r;
@@ -486,7 +517,7 @@ vec2 homePlatePos(float id) {
 
 vec2 randomPlatePos(float id, float salt) {
   vec2 rnd = hash22(vec2(id * 917.3 + salt * 13.7, salt * 31.1 + id * 271.9));
-  if (uGeom == 0) {
+  if (uGeom != 1) {
     float r = sqrt(rnd.x) * 0.442;
     float ang = rnd.y * 6.28318530718;
     return vec2(cos(ang), sin(ang)) * r;
@@ -506,23 +537,25 @@ void main() {
     return;
   }
 
-  // 1. Start from fixed uniform home seed (x0, y0) and run 5 quadratic-converging Newton projection
-  //    steps onto the exact Lorentzian |Psi(p)| = 0 nodal contours: p -= (Psi / |grad Psi|^2) * grad Psi.
+  // 1. Start from fixed uniform home seed (x0, y0) and run 6 quadratic-converging Newton projection
+  //    steps onto the exact Lorentzian |Psi(p)| = 0 nodal contours so 32k grains draw delicate powdery ridges.
   vec2 targetPos = homePlatePos(id);
   const float eps = 0.0014;
-  for (int s = 0; s < 5; s++) {
+  vec2 lastGrad = vec2(1.0, 0.0);
+  for (int s = 0; s < 6; s++) {
     float f0 = evalChladniPsi(targetPos, uGeom);
     float fx = (evalChladniPsi(targetPos + vec2(eps, 0.0), uGeom)
               - evalChladniPsi(targetPos - vec2(eps, 0.0), uGeom)) / (2.0 * eps);
     float fy = (evalChladniPsi(targetPos + vec2(0.0, eps), uGeom)
               - evalChladniPsi(targetPos - vec2(0.0, eps), uGeom)) / (2.0 * eps);
     vec2 grad = vec2(fx, fy);
-    float g2 = dot(grad, grad) + 0.045;
+    lastGrad = grad;
+    float g2 = dot(grad, grad) + 0.036;
     vec2 stepVec = clamp((f0 * grad) / g2, vec2(-0.055), vec2(0.055));
-    targetPos -= stepVec * 0.85;
+    targetPos -= stepVec * 0.88;
 
     // Soft interior keep-in (zero rim clumping!)
-    if (uGeom == 0) {
+    if (uGeom != 1) {
       float rT = length(targetPos);
       if (rT > 0.440) {
         targetPos *= (0.440 - (rT - 0.440) * 0.5) / rT;
@@ -536,16 +569,26 @@ void main() {
     }
   }
 
-  // 2. Smooth physical spring-glide toward targetPos + resonance-dependent crystalline micro-shimmer
-  //    (tighter & calmer right on a true plate eigenfrequency, gently livelier between resonances)
-  vec2 pos = mix(prevPos, targetPos, 0.14);
+  // Micro powdery grain spread perpendicular & tangent to the nodal line (natural CymaVis fine-sand texture)
+  vec2 grainSpread = hash22(vec2(id * 419.1 + 2.3, id * 887.7 + 5.1)) * 2.0 - 1.0;
+  float gLen = max(0.001, length(lastGrad));
+  vec2 gNorm = lastGrad / gLen;
+  vec2 gTang = vec2(-gNorm.y, gNorm.x);
+  targetPos += gNorm * (grainSpread.x * 0.0011) + gTang * (grainSpread.y * 0.0018);
+
+  // 2. Smooth physical spring-glide toward targetPos + bell-curve mid-transition acoustic agitation:
+  //    grains gently loosen & shimmer as the old pattern dissolves (sin(PI * morphT)), then glide
+  //    and lock razor-sharp onto the new nodal lines as morphT -> 1.0.
+  float morphBurst = clamp(uMorphAgitation, 0.0, 1.0);
+  float glideRate = mix(0.16, 0.095, morphBurst);
+  vec2 pos = mix(prevPos, targetPos, glideRate);
   float localPsi = abs(evalChladniPsi(pos, uGeom));
   vec2 rnd = hash22(vec2(id * 613.7 + uSeed * 19.3, uSeed * 43.1 + pos.x * 137.0 + pos.y * 89.0)) * 2.0 - 1.0;
-  float offResJitter = (1.0 - clamp(uResonanceSharpness, 0.0, 1.0)) * 0.0012;
-  float shimmerAmp = 0.00018 + offResJitter + 0.0034 * smoothstep(0.08, 0.65, localPsi) + uAgitation * 0.010;
+  float offResJitter = (1.0 - clamp(uResonanceSharpness, 0.0, 1.0)) * 0.0010;
+  float shimmerAmp = 0.00016 + offResJitter + morphBurst * 0.0068 + 0.0032 * smoothstep(0.06, 0.58, localPsi) + uAgitation * 0.009;
   pos += rnd * shimmerAmp;
 
-  if (uGeom == 0) {
+  if (uGeom != 1) {
     float rP = length(pos);
     if (rP > 0.442) pos *= 0.442 / rP;
   } else {
@@ -553,9 +596,13 @@ void main() {
   }
 
   float travel = length(targetPos - prevPos);
-  float offResAg = (1.0 - clamp(uResonanceSharpness, 0.0, 1.0)) * 0.18;
-  float targetAg = clamp(smoothstep(0.14, 0.65, localPsi) + travel * 10.0 + uAgitation * 0.55 + offResAg, 0.0, 1.0);
-  float nextAg = mix(prevAg, targetAg, 0.22);
+  float offResAg = (1.0 - clamp(uResonanceSharpness, 0.0, 1.0)) * 0.16;
+  float targetAg = clamp(
+    smoothstep(0.14, 0.65, localPsi) + travel * 9.5 + morphBurst * 0.48 + uAgitation * 0.45 + offResAg,
+    0.0,
+    1.0
+  );
+  float nextAg = mix(prevAg, targetAg, 0.20);
   vOutGrain = vec4(pos, id, nextAg);
 }
 `;
@@ -581,6 +628,7 @@ uniform float uBreath;
 uniform int   uBreathActive;
 uniform float uFft;
 uniform float uFade;
+uniform int   uPlateFinish; // 0 = Obsidian Brass, 1 = Etched Copper/Gold
 
 out vec3  vGrainCol;
 out float vGrainAlpha;
@@ -605,30 +653,39 @@ void main() {
 
   gl_Position = vec4(ndc, 0.0, 1.0);
 
-  // Crisp sparkling pinpoint grain size: 1.6 - 3.0 px DPR-scaled over the silica powder bed
+  // Delicate CymaVis-inspired fine pinpoint silica grains (1.35 - 2.45 px DPR-scaled)
   float dprScale = clamp(uResolution.y / 640.0, 0.85, 1.75);
   float sizeVar = fract(id * 37.73);
-  gl_PointSize = clamp((1.62 + 1.04 * sizeVar + 0.30 * ag) * dprScale, 1.55, 3.02);
-
-  // Warm ivory / champagne / antique-gold silica crystals with brighter golden sparkle
-  vec3 silicaIvory     = vec3(1.00, 0.96, 0.82);
-  vec3 silicaChampagne = vec3(1.00, 0.88, 0.58);
-  vec3 silicaGold      = vec3(0.96, 0.74, 0.32);
-  vec3 syncTint        = hsv2rgb(vec3(fract(uHue), max(0.32, uSat * 0.72), 0.96));
+  gl_PointSize = clamp((1.36 + 0.88 * sizeVar + 0.24 * ag) * dprScale, 1.30, 2.55);
 
   float toneA = fract(id * 19.31);
   float toneB = fract(id * 53.17);
-  vec3 baseSand = mix(silicaGold, silicaChampagne, toneA);
-  baseSand = mix(baseSand, silicaIvory, smoothstep(0.32, 0.94, toneB) * 0.65);
-
-  // Wider full-brightness lock band (normE < 0.22): vibrant warm-gold additive glitter on nodal
-  // ridges, gently dimmed to delicate dancing gold dust (~0.24 alpha) inside antinodes.
-  float locked = smoothstep(0.06, 0.86, clamp(1.0 - ag, 0.0, 1.0));
-  vGrainCol = mix(baseSand, syncTint, 0.08) * mix(0.62, 1.05, locked);
-
+  float locked = smoothstep(0.05, 0.84, clamp(1.0 - ag, 0.0, 1.0));
   float glint = pow(0.5 + 0.5 * sin(uTime * (2.6 + ag * 13.0) + id * 431.7), 5.0);
-  vSparkle = glint * (0.42 + 0.55 * ag + 0.22 * uFft);
-  vGrainAlpha = mix(0.22, 0.60, locked) * uFade;
+
+  if (uPlateFinish == 1) {
+    // Copper / Gold Plate: deep etched indigo-violet & royal amethyst powdery grains
+    vec3 indigoDeep = vec3(0.08, 0.05, 0.24);
+    vec3 violetMid  = vec3(0.18, 0.10, 0.42);
+    vec3 plumAccent = vec3(0.28, 0.14, 0.52);
+    vec3 baseSand = mix(indigoDeep, violetMid, toneA);
+    baseSand = mix(baseSand, plumAccent, smoothstep(0.45, 0.95, toneB) * 0.55);
+    vGrainCol = baseSand * mix(1.25, 0.88, locked);
+    vSparkle = glint * 0.14;
+    vGrainAlpha = mix(0.24, 0.84, locked) * uFade;
+  } else {
+    // Obsidian Brass Plate: crisp luminous ivory / champagne-gold silica grains
+    vec3 silicaIvory     = vec3(1.00, 0.97, 0.86);
+    vec3 silicaChampagne = vec3(1.00, 0.88, 0.58);
+    vec3 silicaGold      = vec3(0.96, 0.74, 0.34);
+    vec3 syncTint        = hsv2rgb(vec3(fract(uHue), max(0.32, uSat * 0.72), 0.96));
+
+    vec3 baseSand = mix(silicaGold, silicaChampagne, toneA);
+    baseSand = mix(baseSand, silicaIvory, smoothstep(0.26, 0.90, toneB) * 0.72);
+    vGrainCol = mix(baseSand, syncTint, 0.07) * mix(0.68, 1.18, locked);
+    vSparkle = glint * (0.45 + 0.52 * ag + 0.22 * uFft);
+    vGrainAlpha = mix(0.22, 0.74, locked) * uFade;
+  }
 }
 `;
 
@@ -645,12 +702,12 @@ void main() {
   float d2 = dot(c, c);
   if (d2 > 0.25) discard;
 
-  // Crisp anti-aliased spherical sand grain micro-shading + pinpoint specular highlight
-  float edge = smoothstep(0.25, 0.055, d2);
+  // Crisp anti-aliased fine spherical sand grain micro-shading + pinpoint specular highlight
+  float edge = smoothstep(0.25, 0.045, d2);
   float z = sqrt(max(0.0, 0.25 - d2));
   vec3 n = normalize(vec3(c.x, -c.y, z));
-  float diff = 0.68 + 0.32 * max(dot(n, normalize(vec3(-0.35, 0.45, 0.82))), 0.0);
-  vec3 col = vGrainCol * diff + vec3(1.0, 0.96, 0.85) * (vSparkle * smoothstep(0.18, 0.02, d2));
+  float diff = 0.70 + 0.30 * max(dot(n, normalize(vec3(-0.35, 0.45, 0.82))), 0.0);
+  vec3 col = vGrainCol * diff + vec3(1.0, 0.96, 0.86) * (vSparkle * smoothstep(0.18, 0.02, d2));
 
   fragColor = vec4(col, vGrainAlpha * edge);
 }
@@ -675,7 +732,7 @@ float decodeSandS(float v) {
 vec3 evalLiveWaveOverlay(vec2 p, float t) {
   vec2 dishUv = p * 1.12 + 0.5;
   vec2 d = dishUv - 0.5;
-  float edgeMask = (uCymaticGeom == 0)
+  float edgeMask = (uCymaticGeom != 1)
     ? smoothstep(0.472, 0.435, length(d))
     : smoothstep(0.460, 0.425, max(abs(d.x), abs(d.y)));
   if (edgeMask <= 0.001) return vec3(0.0);
@@ -1170,7 +1227,7 @@ void main() {
   float r = length(d);
   float sq = max(abs(d.x), abs(d.y));
 
-  bool isCircle = (uCymaticGeom == 0);
+  bool isCircle = (uCymaticGeom != 1);
   float edgeCoord = isCircle ? r : sq;
   float innerLim = isCircle ? 0.466 : 0.453;
   float rimOuter = isCircle ? 0.494 : 0.480;
@@ -1181,7 +1238,7 @@ void main() {
   // Deep studio table backdrop outside the dish/plate
   vec3 bg = vec3(0.008, 0.011, 0.020) + pal * (0.042 * exp(-edgeCoord * 3.2));
 
-  // Machined metallic dish rim / Beveled Chladni brass plate bezel
+  // Machined metallic dish rim / Beveled Chladni brass or etched copper-bronze plate bezel
   float rimMask = smoothstep(innerLim - 0.004, innerLim + 0.003, edgeCoord)
                 * smoothstep(rimOuter + 0.005, rimOuter - 0.004, edgeCoord);
   float rimAngle = atan(d.y, d.x);
@@ -1191,16 +1248,15 @@ void main() {
     float rimSheen = 0.35 + 0.65 * pow(0.5 + 0.5 * cos(rimAngle * 2.0 - 0.7), 2.5);
     rimMetal = mix(vec3(0.14, 0.17, 0.22), vec3(0.55, 0.68, 0.80), rimSheen) + pal * 0.14;
   } else {
-    // 3D beveled machined brass rim with studio key highlight, warm bounce, and inner chamfer gleam
     float bevelProfile = sin(rimT * PI);
     float keyLight = pow(0.5 + 0.5 * cos(rimAngle - 2.35), 2.2);
     float bounceLight = pow(0.5 + 0.5 * cos(rimAngle + 0.75), 3.0) * 0.42;
     float innerChamfer = exp(-pow((rimT - 0.14) * 14.0, 2.0)) * (0.35 + 0.65 * keyLight);
     float crestSpec = exp(-pow((rimT - 0.44) * 8.5, 2.0)) * (0.28 + 0.72 * keyLight);
     float outerLip = smoothstep(0.98, 0.78, rimT);
-    vec3 brassDark = vec3(0.15, 0.11, 0.055);
-    vec3 brassMid  = vec3(0.64, 0.48, 0.22);
-    vec3 brassHi   = vec3(1.00, 0.89, 0.58);
+    vec3 brassDark = (uPlateFinish == 1) ? vec3(0.16, 0.08, 0.04) : vec3(0.15, 0.11, 0.055);
+    vec3 brassMid  = (uPlateFinish == 1) ? vec3(0.58, 0.34, 0.16) : vec3(0.64, 0.48, 0.22);
+    vec3 brassHi   = (uPlateFinish == 1) ? vec3(0.96, 0.76, 0.48) : vec3(1.00, 0.89, 0.58);
     rimMetal = mix(brassDark, brassMid, 0.28 + 0.72 * bevelProfile * (0.45 + 0.55 * keyLight + bounceLight));
     rimMetal += brassHi * (crestSpec * 0.52 + innerChamfer * 0.42);
     rimMetal *= (0.55 + 0.45 * outerLip);
@@ -1271,61 +1327,71 @@ void main() {
     float meniscus = exp(-abs(edgeCoord - innerLim) * 65.0) * 0.28;
     surfaceCol += mix(pal, vec3(0.78, 0.90, 1.0), 0.45) * meniscus;
   } else {
-    // === CHLADNI SAND PLATE: True High-Q Ernst Chladni Eigenmodes (|Psi(p)| = 0) ===
-    // Vivid fwidth() anti-aliased warm ivory-white / champagne-gold silica powder ribbon
-    // over a brushed dark-obsidian studio plate + beveled brass rim (32k glittering grains on top!)
+    // === CHLADNI SAND PLATE: Delicate CymaVis-Inspired Powdery Trace + 32,000 Fine Grains ===
+    // Supports both Obsidian Brass (uPlateFinish == 0) and Etched Copper/Gold (uPlateFinish == 1).
 
-    // Subtle anisotropic brushed dark obsidian grain (radial lathe on Circle, fine linear on Square)
+    // Subtle anisotropic brushed metal grain (radial lathe on Circle/Pure Polar, linear on Square)
     float brushFine = isCircle
-      ? (0.94 + 0.04 * sin(r * 240.0) + 0.02 * sin(r * 520.0 + rimAngle * 2.0))
-      : (0.94 + 0.04 * sin(d.x * 310.0) + 0.02 * cos(d.y * 190.0));
-    float anisoSheen = 0.88 + 0.12 * pow(0.5 + 0.5 * cos(rimAngle * 2.0 - 1.55), 2.0);
+      ? (0.93 + 0.045 * sin(r * 250.0) + 0.025 * sin(r * 540.0 + rimAngle * 2.0))
+      : (0.93 + 0.045 * sin(d.x * 320.0) + 0.025 * cos(d.y * 200.0));
+    float anisoSheen = 0.84 + 0.16 * pow(0.5 + 0.5 * cos(rimAngle * 2.0 - 1.55), 2.0);
 
-    // Soft overhead studio spotlight centered slightly upper-left for rich dark obsidian depth
-    vec2 spotVec = d - vec2(-0.075, 0.085);
-    float studioSpot = exp(-dot(spotVec, spotVec) * 4.4);
-    vec3 obsidianEdge = vec3(0.008, 0.010, 0.016);
-    vec3 obsidianSpot = vec3(0.028, 0.032, 0.044);
-    vec3 plateCol = mix(obsidianEdge, obsidianSpot, studioSpot) * brushFine * anisoSheen;
+    // Soft overhead studio spotlight centered slightly upper-left for metallic depth
+    vec2 spotVec = d - vec2(-0.08, 0.09);
+    float studioSpot = exp(-dot(spotVec, spotVec) * 4.0);
+    vec3 plateCol;
+    if (uPlateFinish == 1) {
+      // Warm brushed etched Copper / Gold metallic disc
+      vec3 copperEdge = vec3(0.36, 0.20, 0.09);
+      vec3 copperMid  = vec3(0.68, 0.43, 0.20);
+      vec3 goldSpot   = vec3(0.92, 0.69, 0.36);
+      plateCol = mix(copperEdge, copperMid, smoothstep(0.46, 0.10, edgeCoord) * 0.65 + 0.35);
+      plateCol = mix(plateCol, goldSpot, studioSpot * 0.68) * brushFine * anisoSheen;
+    } else {
+      vec3 obsidianEdge = vec3(0.008, 0.010, 0.016);
+      vec3 obsidianSpot = vec3(0.028, 0.032, 0.044);
+      plateCol = mix(obsidianEdge, obsidianSpot, studioSpot) * brushFine * anisoSheen;
+    }
 
-    // Soft directional inner rim drop shadow (ambient occlusion tucked under the beveled brass rim)
+    // Soft directional inner rim drop shadow (ambient occlusion tucked under the beveled rim)
     float rimDistIn = max(0.0, innerLim - edgeCoord);
     float innerAO = 1.0 - exp(-rimDistIn * 54.0);
     float dirBias = 0.72 + 0.28 * cos(rimAngle - 2.35);
-    plateCol *= mix(1.0, 0.32 + 0.68 * innerAO, clamp(dirBias, 0.45, 1.0));
+    plateCol *= mix(1.0, (uPlateFinish == 1 ? 0.45 : 0.32) + (uPlateFinish == 1 ? 0.55 : 0.68) * innerAO, clamp(dirBias, 0.45, 1.0));
 
-    // Exact Kirchhoff-Love Lorentzian modal zero-crossing powder ribbon (fwidth() screen-pixel crisp!)
+    // Delicate CymaVis powdery residue trace under the 32,000 fine grains (dialed way back so
+    // the individual grains themselves draw the crisp, powdery nodal lines!)
     float psi = evalChladniPsi(d, uCymaticGeom);
     float fw = max(fwidth(psi), 0.0052);
     float distPx = abs(psi) / fw;
     float rimKeepIn = smoothstep(innerLim - 0.003, innerLim - 0.016, edgeCoord);
     float pinKeepOut = smoothstep(0.016, 0.025, r);
 
-    // Fine dual-scale sandy grain micro-texture breaks the ribbon edge into authentic silica powder
-    float grainFine = hash21(floor(dishUv * 768.0) + vec2(3.7, 9.1));
-    float grainUltra = hash21(floor(dishUv * 1400.0) + vec2(17.3, 5.4));
-    float sandTex = 0.78 + 0.34 * (grainFine * 0.58 + grainUltra * 0.42);
-    float edgeScatter = (grainFine - 0.5) * mix(1.65, 1.32, uResonanceSharpness);
+    float grainFine = hash21(floor(dishUv * 820.0) + vec2(3.7, 9.1));
+    float grainUltra = hash21(floor(dishUv * 1500.0) + vec2(17.3, 5.4));
+    float sandTex = 0.65 + 0.55 * (grainFine * 0.55 + grainUltra * 0.45);
+    float edgeScatter = (grainFine - 0.5) * 1.45;
 
-    // Right on a true brass-plate eigenfrequency (uResonanceSharpness ~ 1), ribbons tighten razor-sharp;
-    // at extreme 5x–6x cathedral spatial densities, slim the ribbon cleanly so every delicate cell stays open!
     float densitySlim = smoothstep(0.045, 0.24, fw);
-    float ribbonOuter = mix(4.65, 3.95, uResonanceSharpness) * mix(1.0, 0.68, densitySlim);
-    float coreGain    = mix(0.84, 0.98, uResonanceSharpness);
-    float powderRibbon = (1.0 - smoothstep(0.95, ribbonOuter, distPx + edgeScatter * mix(1.0, 0.72, densitySlim))) * rimKeepIn * pinKeepOut;
-    float powderCore   = (1.0 - smoothstep(0.0, mix(1.95, 1.35, densitySlim), distPx)) * coreGain * rimKeepIn * pinKeepOut;
-    float powderHalo   = exp(-distPx * 0.36) * 0.14 * rimKeepIn * pinKeepOut;
+    float traceWidth = mix(2.45, 2.05, uResonanceSharpness) * mix(1.0, 0.76, densitySlim);
+    float morphFade = 1.0 - 0.55 * clamp(uMorphAgitation, 0.0, 1.0);
+    float dustTrace = (1.0 - smoothstep(0.45, traceWidth, distPx + edgeScatter)) * rimKeepIn * pinKeepOut * morphFade;
+    float dustCore  = (1.0 - smoothstep(0.0, mix(1.25, 0.95, densitySlim), distPx)) * rimKeepIn * pinKeepOut * morphFade;
 
-    // Crisp warm ivory-white spine -> champagne-gold shoulder -> antique gold powder edges
-    vec3 ivorySpine = vec3(1.00, 0.96, 0.84);
-    vec3 champagne  = vec3(0.98, 0.84, 0.52);
-    vec3 warmGold   = vec3(0.84, 0.62, 0.26);
-    vec3 powderCol  = mix(warmGold, champagne, clamp(powderRibbon, 0.0, 1.0));
-    powderCol = mix(powderCol, ivorySpine, clamp(powderCore * 0.85, 0.0, 1.0));
-    powderCol = mix(powderCol, pal, 0.05) * sandTex * (0.86 + 0.22 * studioSpot);
-
-    plateCol = mix(plateCol, powderCol, clamp(powderRibbon * 0.94 + powderCore * 0.25, 0.0, 0.97));
-    plateCol += champagne * powderHalo;
+    if (uPlateFinish == 1) {
+      // Deep indigo-violet etched nodal contrast on brushed copper/gold metallic disc
+      vec3 etchedIndigo = vec3(0.07, 0.04, 0.20) * (0.78 + 0.30 * grainUltra);
+      vec3 etchedViolet = vec3(0.14, 0.07, 0.34);
+      vec3 etchCol = mix(etchedViolet, etchedIndigo, clamp(dustCore * 0.9, 0.0, 1.0));
+      plateCol = mix(plateCol, etchCol, clamp((dustTrace * 0.42 + dustCore * 0.24) * sandTex, 0.0, 0.62));
+    } else {
+      // Delicate dusty silica under-trace so the 32,000 additive grains lead the visual texture
+      vec3 dustyGold = vec3(0.86, 0.72, 0.42) * sandTex * (0.85 + 0.20 * studioSpot);
+      vec3 ivoryCore = vec3(0.98, 0.92, 0.76);
+      vec3 dustCol = mix(dustyGold, ivoryCore, clamp(dustCore * 0.55, 0.0, 1.0));
+      plateCol = mix(plateCol, dustCol, clamp(dustTrace * 0.30 + dustCore * 0.14, 0.0, 0.42));
+      plateCol += vec3(0.92, 0.76, 0.42) * (exp(-distPx * 0.52) * 0.045 * rimKeepIn * pinKeepOut);
+    }
 
     // Beveled machined bronze center transducer pin with tiny top-left studio specular gleam
     float pinMask = smoothstep(0.016, 0.009, r);
@@ -1333,7 +1399,9 @@ void main() {
     plateCol *= (1.0 - 0.45 * pinShadow);
     vec2 pinLocal = d / 0.015;
     float pinSpec = exp(-dot(pinLocal - vec2(-0.32, 0.32), pinLocal - vec2(-0.32, 0.32)) * 5.0);
-    vec3 pinCol = mix(vec3(0.32, 0.24, 0.12), vec3(0.76, 0.60, 0.34), 0.55 + 0.45 * (1.0 - clamp(r / 0.015, 0.0, 1.0)))
+    vec3 pinDark = (uPlateFinish == 1) ? vec3(0.16, 0.09, 0.05) : vec3(0.32, 0.24, 0.12);
+    vec3 pinHi   = (uPlateFinish == 1) ? vec3(0.55, 0.36, 0.18) : vec3(0.76, 0.60, 0.34);
+    vec3 pinCol = mix(pinDark, pinHi, 0.55 + 0.45 * (1.0 - clamp(r / 0.015, 0.0, 1.0)))
                 + vec3(1.0, 0.92, 0.72) * (pinSpec * 0.45);
     plateCol = mix(plateCol, pinCol, pinMask * 0.92);
     surfaceCol = plateCol;
@@ -1348,7 +1416,7 @@ void main() {
   // 4b. Cymatic Fractal — High-Definition Hermite-Interpolated E_rms + fwidth() Anti-Aliased Filaments
   'cymatic-fractal': `
 vec2 foldToWaveDomain(vec2 pos) {
-  if (uCymaticGeom == 0) {
+  if (uCymaticGeom != 1) {
     // Circular Dish: seamless radial ping-pong fold inside the active physical circular wave field
     float r = length(pos);
     float a = atan(pos.y, pos.x);
@@ -1594,6 +1662,7 @@ uniform float uTime;
 uniform float uProgress;
 uniform float uHue;
 uniform float uSat;
+uniform float uVal;
 uniform int   uPalette;
 uniform int   uCymaticGeom; // 0 = Sphere Chamber, 1 = Cube Chamber
 uniform float uYaw;
@@ -1629,7 +1698,7 @@ vec3 projectPoint(vec3 p, float aspect, float breathScale) {
   return vec3(ndc, zCam);
 }
 
-float cubeEdgeGlow(vec2 ndc, vec3 a, vec3 b, float aspect) {
+float wireSegGlow(vec2 ndc, vec3 a, vec3 b, float aspect, float sharpness, float gain) {
   vec2 pa = ndc - a.xy;
   vec2 ba = b.xy - a.xy;
   if (aspect >= 1.0) {
@@ -1642,8 +1711,30 @@ float cubeEdgeGlow(vec2 ndc, vec3 a, vec3 b, float aspect) {
   float h = clamp(dot(pa, ba) / max(1e-5, dot(ba, ba)), 0.0, 1.0);
   float d = length(pa - ba * h);
   float z = mix(a.z, b.z, h);
-  float depthFade = clamp((4.2 - z) * 0.42, 0.25, 0.95);
-  return (exp(-d * 145.0) * 0.22 + exp(-d * 34.0) * 0.035) * depthFade;
+  // Strong front-to-back depth contrast so 3D volume reads immediately when orbiting
+  float depthFade = clamp((4.15 - z) * 0.52, 0.16, 1.05);
+  return (exp(-d * sharpness) * gain + exp(-d * 30.0) * (gain * 0.16)) * depthFade;
+}
+
+// Projects a true 3D circle on the unit sphere (planeMode: 0=equator XZ, 1=meridian XY, 2=meridian YZ)
+float sphereRingGlow(vec2 ndc, float radius, int planeMode, float aspect, float breathScale) {
+  float acc = 0.0;
+  const int SEGS = 24;
+  vec3 prev;
+  for (int i = 0; i <= SEGS; i++) {
+    float a = (float(i) / float(SEGS)) * TAU;
+    float ca = cos(a) * radius;
+    float sa = sin(a) * radius;
+    vec3 p3 = (planeMode == 0) ? vec3(ca, 0.0, sa)
+            : (planeMode == 1) ? vec3(ca, sa, 0.0)
+            : vec3(0.0, ca, sa);
+    vec3 cur = projectPoint(p3, aspect, breathScale);
+    if (i > 0) {
+      acc += wireSegGlow(ndc, prev, cur, aspect, 175.0, 0.125);
+    }
+    prev = cur;
+  }
+  return min(0.55, acc);
 }
 
 void main() {
@@ -1655,28 +1746,36 @@ void main() {
   float r = length(p);
 
   float breathScale = (uBreathActive == 1) ? mix(0.92, 1.08, uBreath) : 1.0;
+  float lum = clamp(uVal, 0.35, 1.0);
 
-  // Deep obsidian quantum void with faint ambient spectral aura at chamber heart
-  vec3 tint = hsv2rgb(vec3(fract(uHue + 0.04 * sin(uTime * 0.05)), max(0.45, uSat * 0.8), 0.9));
-  vec3 col = vec3(0.005, 0.008, 0.017) + tint * (0.032 * exp(-r * r * 2.4));
+  // Hue-synced & Auto-Light-Journey-reactive spectral colors
+  vec3 primaryTint = hsv2rgb(vec3(fract(uHue), max(0.55, uSat * 0.90), 0.96));
+  vec3 compTint    = hsv2rgb(vec3(fract(uHue + 0.14 + 0.04 * sin(uTime * 0.06)), max(0.52, uSat * 0.85), 0.92));
+  vec3 goldCore    = vec3(1.00, 0.85, 0.50);
+
+  // Deep obsidian space + soft volumetric core glow pulsing gently with breath & FFT
+  float coreInner = exp(-r * r * 14.0) * (0.14 + 0.08 * uFft);
+  float coreHalo  = exp(-r * r * 3.1) * (0.075 + 0.035 * uFft);
+  vec3 col = vec3(0.004, 0.006, 0.015)
+    + mix(primaryTint, goldCore, 0.38) * coreInner
+    + mix(primaryTint, compTint, 0.45) * coreHalo;
 
   if (uCymaticGeom == 0) {
-    // Ultra-faint dark-glass spherical containment halo + subtle 3D equatorial meridian hint
+    // Translucent dark-glass spherical containment shell + true 3D rotating meridian & equatorial wireframe
     float rSphere = 0.72 * breathScale;
-    float rim = exp(-abs(r - rSphere) * 48.0) * 0.16 + exp(-abs(r - rSphere) * 11.0) * 0.038;
-    float glassFill = smoothstep(rSphere + 0.02, rSphere - 0.10, r) * (0.016 + 0.010 * uFft);
-    vec3 rimCol = mix(vec3(0.28, 0.76, 0.96), tint, 0.45);
-    col += rimCol * rim + vec3(0.08, 0.18, 0.34) * glassFill;
+    float rim = exp(-abs(r - rSphere) * 56.0) * 0.24 + exp(-abs(r - rSphere) * 12.0) * 0.048;
+    float glassFill = smoothstep(rSphere + 0.02, rSphere - 0.12, r) * (0.024 + 0.014 * uFft);
+    vec3 rimCol = mix(compTint, primaryTint, 0.55);
 
-    // Subtle 3D tilted equatorial ring inside the dark-glass sphere to anchor 3D orbit perception
-    float cp = cos(uPitch);
-    float sp = sin(uPitch);
-    float eqY = p.y / max(0.18, abs(sp) + 0.18);
-    float eqR = length(vec2(p.x, eqY));
-    float eqRing = exp(-abs(eqR - rSphere * 0.99) * 58.0) * smoothstep(rSphere + 0.02, rSphere - 0.01, r) * 0.075 * (0.4 + 0.6 * abs(cp));
-    col += rimCol * eqRing;
+    float eqGlow = sphereRingGlow(ndc, 0.91, 0, aspect, breathScale);
+    float m1Glow = sphereRingGlow(ndc, 0.91, 1, aspect, breathScale);
+    float m2Glow = sphereRingGlow(ndc, 0.91, 2, aspect, breathScale);
+
+    col += rimCol * (rim + eqGlow * 1.15)
+      + mix(primaryTint, vec3(0.85, 0.95, 1.0), 0.35) * ((m1Glow + m2Glow) * 0.72)
+      + mix(vec3(0.06, 0.14, 0.28), primaryTint * 0.28, 0.45) * glassFill;
   } else {
-    // Subtle faint 3D wireframe cube container rotated identically to the 18,000 photons
+    // Crisp 3D translucent cavity wireframe cube + subtle internal axis crosshairs
     float s = 0.85;
     vec3 c000 = projectPoint(vec3(-s, -s, -s), aspect, breathScale);
     vec3 c100 = projectPoint(vec3( s, -s, -s), aspect, breathScale);
@@ -1688,18 +1787,29 @@ void main() {
     vec3 c111 = projectPoint(vec3( s,  s,  s), aspect, breathScale);
 
     float wire = 0.0;
-    wire += cubeEdgeGlow(ndc, c000, c100, aspect) + cubeEdgeGlow(ndc, c010, c110, aspect);
-    wire += cubeEdgeGlow(ndc, c001, c101, aspect) + cubeEdgeGlow(ndc, c011, c111, aspect);
-    wire += cubeEdgeGlow(ndc, c000, c010, aspect) + cubeEdgeGlow(ndc, c100, c110, aspect);
-    wire += cubeEdgeGlow(ndc, c001, c011, aspect) + cubeEdgeGlow(ndc, c101, c111, aspect);
-    wire += cubeEdgeGlow(ndc, c000, c001, aspect) + cubeEdgeGlow(ndc, c100, c101, aspect);
-    wire += cubeEdgeGlow(ndc, c010, c011, aspect) + cubeEdgeGlow(ndc, c110, c111, aspect);
+    wire += wireSegGlow(ndc, c000, c100, aspect, 155.0, 0.26) + wireSegGlow(ndc, c010, c110, aspect, 155.0, 0.26);
+    wire += wireSegGlow(ndc, c001, c101, aspect, 155.0, 0.26) + wireSegGlow(ndc, c011, c111, aspect, 155.0, 0.26);
+    wire += wireSegGlow(ndc, c000, c010, aspect, 155.0, 0.26) + wireSegGlow(ndc, c100, c110, aspect, 155.0, 0.26);
+    wire += wireSegGlow(ndc, c001, c011, aspect, 155.0, 0.26) + wireSegGlow(ndc, c101, c111, aspect, 155.0, 0.26);
+    wire += wireSegGlow(ndc, c000, c001, aspect, 155.0, 0.26) + wireSegGlow(ndc, c100, c101, aspect, 155.0, 0.26);
+    wire += wireSegGlow(ndc, c010, c011, aspect, 155.0, 0.26) + wireSegGlow(ndc, c110, c111, aspect, 155.0, 0.26);
 
-    vec3 wireCol = mix(vec3(0.32, 0.78, 0.96), tint, 0.45);
-    col += wireCol * wire;
+    // Delicate inner cavity axis filaments
+    vec3 axN = projectPoint(vec3(-s, 0.0, 0.0), aspect, breathScale);
+    vec3 axP = projectPoint(vec3( s, 0.0, 0.0), aspect, breathScale);
+    vec3 ayN = projectPoint(vec3(0.0, -s, 0.0), aspect, breathScale);
+    vec3 ayP = projectPoint(vec3(0.0,  s, 0.0), aspect, breathScale);
+    vec3 azN = projectPoint(vec3(0.0, 0.0, -s), aspect, breathScale);
+    vec3 azP = projectPoint(vec3(0.0, 0.0,  s), aspect, breathScale);
+    float axes = wireSegGlow(ndc, axN, axP, aspect, 210.0, 0.09)
+               + wireSegGlow(ndc, ayN, ayP, aspect, 210.0, 0.09)
+               + wireSegGlow(ndc, azN, azP, aspect, 210.0, 0.09);
+
+    vec3 wireCol = mix(compTint, primaryTint, 0.55);
+    col += wireCol * wire + mix(primaryTint, goldCore, 0.4) * axes;
   }
 
-  fragColor = vec4(clamp(col * uFade, 0.0, 1.0), 1.0);
+  fragColor = vec4(clamp(col * lum * uFade, 0.0, 1.0), 1.0);
 }
 `;
 
@@ -1713,6 +1823,7 @@ uniform float uTime;
 uniform float uProgress;
 uniform float uHue;
 uniform float uSat;
+uniform float uVal;
 uniform int   uPalette;
 uniform int   uCymaticGeom; // 0 = Sphere Chamber, 1 = Cube Chamber
 uniform float uScale;       // 0.5..6.0 Plate Scale / Zoom
@@ -1741,15 +1852,15 @@ vec3 hsv2rgb(vec3 c) {
   return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
 }
 
-// Smooth C-infinity azimuthal cosine blend between adjacent integers (zero seam at phi = +/-PI)
+// Exact integer-blended azimuthal symmetry (zero seam at phi = +/-PI, crisp readable radial lobes)
 float smoothAzim3D(float phi, float order, float phaseShift) {
-  float mLo = max(1.0, floor(order));
+  float mLo = max(2.0, floor(order));
   float mHi = mLo + 1.0;
-  float frac = smoothstep(0.15, 0.85, fract(order));
+  float frac = smoothstep(0.22, 0.78, fract(order));
   return mix(cos(mLo * phi + phaseShift), cos(mHi * phi + phaseShift), frac);
 }
 
-// Evaluates the real 3D acoustic standing-wave eigenstate Psi(x,y,z) across 1..4 active tones
+// Evaluates high-contrast 3D spherical/cubic harmonic standing-wave eigenstates Psi(x,y,z)
 float evalStandingField(vec3 p, out float phaseMix) {
   float sumPsi = 0.0;
   float sumW = 0.0;
@@ -1777,35 +1888,33 @@ float evalStandingField(vec3 p, out float phaseMix) {
     float fClamped = clamp(fNorm, 0.0, 1.85);
 
     float fk = float(k);
-    float phaseK = t * (0.24 + 0.13 * fk + beatMod) + fk * 1.47;
+    float phaseK = t * (0.20 + 0.11 * fk + beatMod) + fk * 1.47;
     float psiK = 0.0;
 
     if (uCymaticGeom == 0) {
-      // 3D Spherical Harmonic / Acoustic Levitation Eigenstates Psi(r, theta, phi)
-      float kr = mix(1.55, 4.95, fClamped);
-      float lOrder = mix(2.0, 7.8, fClamped);
-      float mOrder = mix(2.0, 8.2, fClamped);
+      // Crisp 3D Spherical Harmonic Nodal Shells: concentric radial standing shells + distinct symmetry lobes
+      float kr = mix(2.0, 5.2, fClamped);
+      float lOrder = mix(2.0, 7.0, fClamped);
+      float mOrder = mix(3.0, 8.0, fClamped);
 
-      float radial = cos(kr * r * PI + 0.22 * sin(phaseK * 0.55));
-      float zonal = cos(lOrder * theta);
-      float azim = smoothAzim3D(phi, mOrder, phaseK * 0.32 * (mod(fk, 2.0) < 0.5 ? 1.0 : -1.0));
-      float tess = sinT * cos(max(1.0, lOrder * 0.62) * theta) * azim;
-      psiK = radial * (0.44 * zonal + 0.56 * tess)
-           + 0.28 * sin(kr * r * PI) * (0.52 * zonal - 0.48 * tess);
+      float radialShell = cos(kr * r * PI + 0.16 * sin(phaseK * 0.45));
+      float zonal = cos(floor(lOrder + 0.5) * theta);
+      float azim = smoothAzim3D(phi, mOrder, phaseK * 0.24 * (mod(fk, 2.0) < 0.5 ? 1.0 : -1.0));
+      float lobe = sinT * cos(max(1.0, floor(lOrder * 0.5 + 0.5)) * theta) * azim;
+      psiK = radialShell * (0.38 + 0.44 * lobe + 0.28 * zonal) + 0.24 * sin(kr * r * PI) * lobe;
     } else {
-      // 3D Cubic Cavity Standing-Wave Lattices cos(nx*pi*x)cos(ny*pi*y)cos(nz*pi*z)
-      float nx = mix(1.45, 5.25, fClamped);
-      float ny = mix(1.95, 5.85, fClamped);
-      float nz = mix(1.25, 4.65, fClamped);
+      // Crisp 3D Cubic Cavity Standing-Wave Lattices: exact integer-blended harmonic nodal sheets
+      float nx = floor(mix(2.0, 5.5, fClamped) + 0.5);
+      float ny = floor(mix(2.0, 6.0, fClamped) + 0.5);
+      float nz = floor(mix(1.0, 4.5, fClamped) + 0.5);
 
       float cA = cos(nx * PI * p.x) * cos(ny * PI * p.y) * cos(nz * PI * p.z);
       float cB = cos(ny * PI * p.x) * cos(nz * PI * p.y) * cos(nx * PI * p.z);
-      float cC = sin(nz * PI * p.x) * sin(nx * PI * p.y) * sin(ny * PI * p.z);
-      psiK = cA - 0.85 * cB * cos(phaseK * 0.42) + 0.42 * cC * sin(phaseK * 0.34);
+      float cC = cos(nz * PI * p.x) * cos(nx * PI * p.y) * cos(ny * PI * p.z);
+      psiK = cA + 0.72 * cB * cos(phaseK * 0.32) - 0.55 * cC * sin(phaseK * 0.26);
     }
 
-    // Subtle multi-tone breathing phase interference so stacked chords continuously phase-morph
-    float superMod = (uToneCount > 1) ? (0.72 + 0.28 * cos(phaseK * 0.65)) : 1.0;
+    float superMod = (uToneCount > 1) ? (0.74 + 0.26 * cos(phaseK * 0.55)) : 1.0;
     sumPsi += w * superMod * psiK;
     sumPhase += w * (0.5 + 0.5 * psiK);
     sumW += w;
@@ -1827,60 +1936,99 @@ vec3 camTransform(vec3 p, float yaw, float pitch) {
 void main() {
   float id = aSeed.w;
   float t = uTime * uSpeed;
+  float logSpan = log2(963.0) - log2(100.0);
+  float primaryHz = max(60.0, uToneHz[0]);
+  float fNorm0 = clamp((log2(primaryHz) - log2(100.0)) / logSpan + log2(max(0.5, uScale)) * 0.42, 0.0, 1.85);
 
-  // Map low-discrepancy 3D seeds uniformly inside Sphere or Cube (zero gravity, zero rim clumping)
+  bool isFilament = (id > 0.88);
   vec3 p;
-  if (uCymaticGeom == 0) {
-    vec3 dir = normalize(aSeed.xyz + vec3(1e-4, -1e-4, 1e-4));
-    float rad = pow(fract(id * 11.73 + length(aSeed.xyz) * 0.41), 0.37) * 0.88;
-    p = dir * rad;
-  } else {
-    p = aSeed.xyz * 0.82;
-  }
-
-  // Gentle organic orbital flow through the volumetric seed space so photons shimmer alive
-  float driftA = t * 0.085 + id * TAU;
-  p += 0.032 * vec3(sin(driftA), cos(driftA * 0.77 + 1.1), sin(driftA * 0.61 - 0.8));
-
-  // 4-step tetrahedral Newton relaxation onto exact 3D standing-wave nodal manifolds (Psi(p) = 0)
   float phaseMix = 0.5;
-  float dummyPhase = 0.0;
-  const float eps = 0.017;
-  const vec3 e1 = vec3( 1.0, -1.0, -1.0);
-  const vec3 e2 = vec3(-1.0, -1.0,  1.0);
-  const vec3 e3 = vec3(-1.0,  1.0, -1.0);
-  const vec3 e4 = vec3( 1.0,  1.0,  1.0);
+  float nodalLock = 1.0;
 
-  for (int i = 0; i < 4; i++) {
-    float f0 = evalStandingField(p, phaseMix);
-    vec3 grad = (
-      e1 * evalStandingField(p + e1 * eps, dummyPhase) +
-      e2 * evalStandingField(p + e2 * eps, dummyPhase) +
-      e3 * evalStandingField(p + e3 * eps, dummyPhase) +
-      e4 * evalStandingField(p + e4 * eps, dummyPhase)
-    ) / (4.0 * eps);
-    float g2 = dot(grad, grad) + 0.075;
-    vec3 stepVec = clamp((f0 * grad) / g2, vec3(-0.17), vec3(0.17));
-    p -= stepVec * 0.72;
-  }
-
-  // Soft interior confinement (no hard boundary wall clumping!)
-  if (uCymaticGeom == 0) {
-    float rNow = length(p);
-    if (rNow > 0.89) {
-      p *= 0.89 / (0.89 + (rNow - 0.89) * 2.4);
+  if (isFilament) {
+    // Dedicated 12% luminous 3D meridian / orbital harmonic energy filaments for effortless 3D readability
+    float u = (id - 0.88) / 0.12;
+    if (uCymaticGeom == 0) {
+      float ringIdx = floor(u * 6.0);
+      float s = fract(u * 6.0) * TAU + t * (0.14 + 0.03 * ringIdx);
+      float lobes = floor(mix(3.0, 8.0, fNorm0) + 0.5);
+      float shellR = mix(0.42, 0.86, mod(ringIdx, 3.0) / 2.0);
+      float waveR = shellR * (1.0 + 0.085 * cos(lobes * s + t * 0.45));
+      if (ringIdx < 3.0) {
+        // Horizontal latitude harmonic rings
+        float lat = (ringIdx - 1.0) * 0.58;
+        p = vec3(cos(s) * cos(lat), sin(lat), sin(s) * cos(lat)) * waveR;
+      } else {
+        // Tilted meridian orbital filaments
+        float tilt = (ringIdx - 3.0) * (PI / 3.0) + t * 0.06;
+        vec3 base = vec3(cos(s), sin(s), 0.0) * waveR;
+        float ct = cos(tilt), st = sin(tilt);
+        p = vec3(base.x * ct - base.z * st, base.y, base.x * st + base.z * ct);
+      }
+      phaseMix = 0.5 + 0.5 * sin(lobes * s);
+    } else {
+      // Cube cavity luminous standing-wave harmonic ribbon filaments
+      float idx = floor(u * 6.0);
+      float s = fract(u * 6.0) * 2.0 - 1.0;
+      float nFreq = floor(mix(2.0, 5.0, fNorm0) + 0.5);
+      float amp = 0.22 * cos(nFreq * PI * s + t * 0.4);
+      float edge = 0.82;
+      if (idx < 2.0) p = vec3(s * edge, amp * (idx < 1.0 ? 1.0 : -1.0), (idx < 1.0 ? 0.36 : -0.36));
+      else if (idx < 4.0) p = vec3((idx < 3.0 ? 0.36 : -0.36), s * edge, amp * (idx < 3.0 ? 1.0 : -1.0));
+      else p = vec3(amp * (idx < 5.0 ? 1.0 : -1.0), (idx < 5.0 ? 0.36 : -0.36), s * edge);
+      phaseMix = 0.5 + 0.5 * cos(nFreq * PI * s);
     }
+    nodalLock = 0.94;
   } else {
-    p = clamp(p, vec3(-0.83), vec3(0.83));
-  }
+    // 88% volumetric photons projected sharply onto 3D spherical/cubic harmonic nodal shells (Psi = 0)
+    if (uCymaticGeom == 0) {
+      vec3 dir = normalize(aSeed.xyz + vec3(1e-4, -1e-4, 1e-4));
+      float rad = pow(fract(id * 11.73 + length(aSeed.xyz) * 0.41), 0.38) * 0.88;
+      p = dir * rad;
+    } else {
+      p = aSeed.xyz * 0.82;
+    }
 
-  // Evaluate final nodal lock quality + apply breath expansion and live Music Ripples pulse
-  float resid = abs(evalStandingField(p, phaseMix));
-  float nodalLock = exp(-resid * 4.8);
+    float driftA = t * 0.075 + id * TAU;
+    p += 0.024 * vec3(sin(driftA), cos(driftA * 0.77 + 1.1), sin(driftA * 0.61 - 0.8));
+
+    // 6-step tetrahedral Newton relaxation -> crisp, sculptural, unmistakable 3D nodal shells
+    float dummyPhase = 0.0;
+    const float eps = 0.015;
+    const vec3 e1 = vec3( 1.0, -1.0, -1.0);
+    const vec3 e2 = vec3(-1.0, -1.0,  1.0);
+    const vec3 e3 = vec3(-1.0,  1.0, -1.0);
+    const vec3 e4 = vec3( 1.0,  1.0,  1.0);
+
+    for (int i = 0; i < 6; i++) {
+      float f0 = evalStandingField(p, phaseMix);
+      vec3 grad = (
+        e1 * evalStandingField(p + e1 * eps, dummyPhase) +
+        e2 * evalStandingField(p + e2 * eps, dummyPhase) +
+        e3 * evalStandingField(p + e3 * eps, dummyPhase) +
+        e4 * evalStandingField(p + e4 * eps, dummyPhase)
+      ) / (4.0 * eps);
+      float g2 = dot(grad, grad) + 0.055;
+      vec3 stepVec = clamp((f0 * grad) / g2, vec3(-0.16), vec3(0.16));
+      p -= stepVec * 0.78;
+    }
+
+    if (uCymaticGeom == 0) {
+      float rNow = length(p);
+      if (rNow > 0.89) {
+        p *= 0.89 / (0.89 + (rNow - 0.89) * 2.4);
+      }
+    } else {
+      p = clamp(p, vec3(-0.83), vec3(0.83));
+    }
+
+    float resid = abs(evalStandingField(p, phaseMix));
+    nodalLock = pow(exp(-resid * 6.5), 1.35);
+  }
 
   float rFinal = length(p);
   float breathScale = (uBreathActive == 1) ? mix(0.92, 1.08, uBreath) : 1.0;
-  float musicWave = 1.0 + uMusicRipple * 0.14 * sin(rFinal * 8.5 - t * 3.8 + id * 2.0);
+  float musicWave = 1.0 + uMusicRipple * 0.13 * sin(rFinal * 8.5 - t * 3.6 + id * 2.0);
   vec3 pWorld = p * breathScale * musicWave;
 
   // Perspective 3D projection matching the chamber containment backdrop
@@ -1893,34 +2041,40 @@ void main() {
 
   gl_Position = vec4(ndc, clamp((zCam - 1.5) / 3.5, -0.95, 0.95), 1.0);
 
-  // Depth-of-field sprite size attenuation
-  float depthAtten = clamp(2.95 / max(1.1, zCam), 0.45, 1.65);
+  // Strong near/far depth-based point size attenuation & near/far brightness contrast
+  float nearFactor = clamp((4.15 - zCam) / 2.10, 0.0, 1.0); // 0 = far back, 1 = crisp foreground
+  float depthSize = mix(0.46, 1.72, pow(nearFactor, 1.15));
   float pxScale = clamp(uResolution.y / 620.0, 0.72, 2.0);
-  gl_PointSize = clamp((2.5 + 3.2 * nodalLock + 1.2 * uFft) * depthAtten * pxScale, 1.5, 10.5);
+  float basePt = isFilament ? (2.2 + 1.2 * uFft) : (1.9 + 3.4 * nodalLock + 1.1 * uFft);
+  gl_PointSize = clamp(basePt * depthSize * pxScale, 1.25, 11.0);
 
-  // Spectral coloring: luminous cyan + cosmic violet + warm gold core on tightly locked nodal energy
-  vec3 cyan = vec3(0.16, 0.88, 1.00);
-  vec3 violet = vec3(0.58, 0.28, 1.00);
-  vec3 gold = vec3(1.00, 0.84, 0.46);
-  vec3 syncTint = hsv2rgb(vec3(fract(uHue + rFinal * 0.16 + phaseMix * 0.12), max(0.55, uSat), 0.98));
+  // Frequency-reactive spectral gradients responding vividly to BOTH manual Visual Hue & Auto Light Journey
+  float lum = clamp(uVal, 0.35, 1.0);
+  float hueSpan = 0.18 + 0.08 * fNorm0;
+  vec3 hueA = hsv2rgb(vec3(fract(uHue - hueSpan * 0.45), max(0.62, uSat), 0.98));
+  vec3 hueB = hsv2rgb(vec3(fract(uHue + hueSpan * 0.55 + rFinal * 0.12), max(0.58, uSat), 0.98));
+  vec3 gold = vec3(1.00, 0.87, 0.52);
 
-  vec3 baseSpec = mix(violet, cyan, smoothstep(0.15, 0.85, rFinal * 0.72 + phaseMix * 0.45));
-  if (uPalette == 0) {
-    baseSpec = mix(baseSpec, syncTint, 0.42);
+  vec3 baseSpec = mix(hueA, hueB, smoothstep(0.10, 0.90, rFinal * 0.65 + phaseMix * 0.45));
+  if (uPalette == 1) {
+    baseSpec = hsv2rgb(vec3(fract(uHue + rFinal * 0.45 + phaseMix * 0.35 + uProgress * 0.4), 0.88, 0.98));
   } else if (uPalette == 2) {
-    baseSpec = mix(vec3(0.06, 0.82, 0.66), gold, rFinal * 0.65);
+    baseSpec = mix(vec3(0.06, 0.84, 0.68), gold, rFinal * 0.65);
   } else if (uPalette == 3) {
-    baseSpec = mix(violet, vec3(0.92, 0.34, 0.82), phaseMix);
+    baseSpec = mix(vec3(0.54, 0.24, 1.0), vec3(0.94, 0.34, 0.84), phaseMix);
   } else if (uPalette == 4) {
-    baseSpec = mix(vec3(0.96, 0.48, 0.16), gold, rFinal * 0.6 + phaseMix * 0.4);
+    baseSpec = mix(vec3(0.98, 0.48, 0.14), gold, rFinal * 0.6 + phaseMix * 0.4);
   }
 
-  float coreGold = pow(nodalLock, 2.2) * (0.45 + 0.55 * exp(-rFinal * 1.45));
-  vColor = mix(baseSpec, gold, clamp(coreGold, 0.0, 0.82)) * (0.85 + 0.35 * uFft);
+  // Far-side atmospheric cool dimming + foreground warm crystalline brilliance
+  vec3 depthTint = mix(baseSpec * vec3(0.55, 0.65, 0.92), baseSpec * 1.18, nearFactor);
+  float coreGold = pow(nodalLock, 2.0) * (isFilament ? 0.58 : (0.40 + 0.55 * exp(-rFinal * 1.35)));
+  vColor = mix(depthTint, gold, clamp(coreGold, 0.0, 0.78)) * (0.88 + 0.34 * uFft) * lum;
 
-  float depthAlpha = clamp((4.4 - zCam) * 0.46, 0.28, 1.0);
-  float shimmer = 0.82 + 0.18 * sin(t * 2.8 + id * 97.3);
-  vAlpha = (0.06 + 0.26 * nodalLock) * depthAlpha * shimmer * uFade;
+  float depthAlpha = mix(0.14, 1.0, pow(nearFactor, 1.25));
+  float shimmer = 0.84 + 0.16 * sin(t * 2.8 + id * 97.3);
+  float baseAlpha = isFilament ? 0.36 : (0.04 + 0.34 * nodalLock);
+  vAlpha = baseAlpha * depthAlpha * shimmer * lum * uFade;
 }
 `;
 
@@ -1972,9 +2126,13 @@ const UNIFORM_NAMES = [
   'uCymaticOverlay',
   'uCymaticMedium',
   'uCymaticGeom',
+  'uPlateFinish',
   'uCymaticScale',
   'uMusicRipple',
-  'uChladniModes',
+  'uPrevModes',
+  'uNextModes',
+  'uMorphT',
+  'uMorphAgitation',
   'uResonanceSharpness',
   'uSimIsFloat',
   'uWaveGridSize',
@@ -2135,6 +2293,7 @@ export class HolographicVisualEngine {
   private smoothedMusicDrive = 0;
   private freqSweepAgitation = 0;
   private lastScatterNonce = 0;
+  private chladniMorpher = new ChladniModeMorpher();
   private contextLost = false;
 
   private rafId: number | null = null;
@@ -2440,7 +2599,10 @@ export class HolographicVisualEngine {
       'uSpeed',
       'uBeatHz',
       'uMusicRipple',
-      'uChladniModes',
+      'uPrevModes',
+      'uNextModes',
+      'uMorphT',
+      'uMorphAgitation',
       'uResonanceSharpness',
       'uScatter',
       'uAgitation',
@@ -2487,6 +2649,7 @@ export class HolographicVisualEngine {
       'uBreathActive',
       'uFft',
       'uFade',
+      'uPlateFinish',
     ] as const;
     const renderUniforms: Record<string, WebGLUniformLocation | null> = {};
     for (const name of renderUniformNames) {
@@ -2502,7 +2665,7 @@ export class HolographicVisualEngine {
       const v = (0.5 + phi2 * (i + 1)) % 1.0;
       let px: number;
       let py: number;
-      if (geom === 'circle') {
+      if (geom !== 'square') {
         const r = Math.sqrt(u) * 0.440;
         const ang = v * Math.PI * 2;
         px = Math.cos(ang) * r;
@@ -2572,11 +2735,11 @@ export class HolographicVisualEngine {
     this.sandParticles = null;
   }
 
-  /** Step 32,000 Chladni sand particles via WebGL2 Transform Feedback onto exact Lorentzian |Psi(p)| = 0 curves. */
+  /** Step 32,000 Chladni sand particles via WebGL2 Transform Feedback onto smoothly morphed |Psi(p)| = 0 curves. */
   private stepSandParticles(
     state: VisualRenderState,
     shaderTime: number,
-    modal: LorentzianPlateResult
+    morph: ChladniMorphSnapshot
   ): SandParticleResources | null {
     const sand = this.ensureSandParticles(state.cymaticGeometry);
     if (!sand || !this.gl) return null;
@@ -2590,10 +2753,7 @@ export class HolographicVisualEngine {
     const plateScale = Math.max(0.5, Math.min(6.0, state.cymaticScale || 1.0));
     const toneSig = `${state.toneCount}|${state.toneHz[0].toFixed(1)}|${state.toneHz[1].toFixed(1)}|${state.toneHz[2].toFixed(1)}|${state.toneHz[3].toFixed(1)}`;
     if (this.lastToneSig && this.lastToneSig !== toneSig) {
-      this.freqSweepAgitation = Math.min(1.0, this.freqSweepAgitation + 0.65);
-    }
-    if (Math.abs(plateScale - this.lastCymaticScale) > 0.015) {
-      this.freqSweepAgitation = Math.min(1.0, this.freqSweepAgitation + 0.45);
+      this.freqSweepAgitation = Math.min(0.65, this.freqSweepAgitation + 0.35);
     }
     this.lastToneSig = toneSig;
     this.lastCymaticScale = plateScale;
@@ -2601,7 +2761,8 @@ export class HolographicVisualEngine {
     const rawMusic = state.cymaticMusicRipples && state.isPlaying ? state.musicRippleSample : 0.0;
     this.smoothedMusicDrive = this.smoothedMusicDrive * 0.86 + rawMusic * 0.14;
 
-    const geomInt = state.cymaticGeometry === 'square' ? 1 : 0;
+    const geomInt =
+      state.cymaticGeometry === 'square' ? 1 : state.cymaticGeometry === 'polar' ? 2 : 0;
     const speed = flowSpeedToScalar(state.flowSpeed);
 
     gl.useProgram(sand.updateProgram);
@@ -2611,8 +2772,11 @@ export class HolographicVisualEngine {
     gl.uniform1f(uu.uSpeed, speed);
     gl.uniform1f(uu.uBeatHz, state.modHz);
     gl.uniform1f(uu.uMusicRipple, this.smoothedMusicDrive);
-    gl.uniform4fv(uu.uChladniModes, modal.uniformVec4s);
-    gl.uniform1f(uu.uResonanceSharpness, modal.resonanceSharpness);
+    gl.uniform4fv(uu.uPrevModes, morph.prevModes);
+    gl.uniform4fv(uu.uNextModes, morph.nextModes);
+    gl.uniform1f(uu.uMorphT, morph.morphT);
+    gl.uniform1f(uu.uMorphAgitation, morph.morphAgitation);
+    gl.uniform1f(uu.uResonanceSharpness, morph.resonanceSharpness);
 
     const runTfStep = (scatterFlag: number, agitation: number, seed: number) => {
       const writeIdx: 0 | 1 = sand.readIdx === 0 ? 1 : 0;
@@ -2650,7 +2814,7 @@ export class HolographicVisualEngine {
     return sand;
   }
 
-  /** Render all 20,000 fine golden-silica sand grains cleanly at full native screen resolution. */
+  /** Render all 32,000 fine powdery sand grains at full native screen resolution (additive on Obsidian Brass, alpha-etched indigo on Copper/Gold). */
   private renderSandParticles(
     sand: SandParticleResources,
     state: VisualRenderState,
@@ -2659,9 +2823,14 @@ export class HolographicVisualEngine {
   ): void {
     if (!this.gl) return;
     const gl = this.gl;
+    const isCopperGold = state.cymaticPlateFinish === 'copper-gold';
 
     gl.enable(gl.BLEND);
-    gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+    if (isCopperGold) {
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    } else {
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+    }
     gl.useProgram(sand.renderProgram);
     gl.bindVertexArray(sand.vaos[sand.readIdx]);
 
@@ -2674,6 +2843,7 @@ export class HolographicVisualEngine {
     gl.uniform1i(ru.uBreathActive, state.breathActive ? 1 : 0);
     gl.uniform1f(ru.uFft, state.fftEnergy);
     gl.uniform1f(ru.uFade, fade);
+    gl.uniform1i(ru.uPlateFinish, isCopperGold ? 1 : 0);
 
     gl.drawArrays(gl.POINTS, 0, sand.count);
     gl.disable(gl.BLEND);
@@ -2692,6 +2862,7 @@ export class HolographicVisualEngine {
       'uProgress',
       'uHue',
       'uSat',
+      'uVal',
       'uPalette',
       'uCymaticGeom',
       'uYaw',
@@ -2737,6 +2908,7 @@ export class HolographicVisualEngine {
       'uProgress',
       'uHue',
       'uSat',
+      'uVal',
       'uPalette',
       'uCymaticGeom',
       'uScale',
@@ -2848,6 +3020,7 @@ export class HolographicVisualEngine {
     gl.uniform1f(cu.uProgress, Math.max(0, Math.min(1, state.progress01)));
     gl.uniform1f(cu.uHue, hue01);
     gl.uniform1f(cu.uSat, state.saturation01);
+    gl.uniform1f(cu.uVal, state.value01);
     gl.uniform1i(cu.uPalette, palIdx);
     gl.uniform1i(cu.uCymaticGeom, geomInt);
     gl.uniform1f(cu.uYaw, state.quantumOrbitYaw);
@@ -2869,6 +3042,7 @@ export class HolographicVisualEngine {
     gl.uniform1f(pu.uProgress, Math.max(0, Math.min(1, state.progress01)));
     gl.uniform1f(pu.uHue, hue01);
     gl.uniform1f(pu.uSat, state.saturation01);
+    gl.uniform1f(pu.uVal, state.value01);
     gl.uniform1i(pu.uPalette, palIdx);
     gl.uniform1i(pu.uCymaticGeom, geomInt);
     gl.uniform1f(pu.uScale, plateScale);
@@ -3164,7 +3338,7 @@ export class HolographicVisualEngine {
         (active.key === 'fractal' && state.cymaticOverlay > 0.005);
       const sim = needsWaveSim ? this.stepWaveSimulation(state) : null;
 
-      let chladniModal: LorentzianPlateResult | null = null;
+      let chladniMorph: ChladniMorphSnapshot | null = null;
       if (runSandParticles) {
         const toneCount = Math.max(1, Math.min(4, state.toneCount));
         const tones: Array<{ hz: number; amp: number }> = [];
@@ -3172,11 +3346,13 @@ export class HolographicVisualEngine {
           tones.push({ hz: state.toneHz[i], amp: state.toneAmp[i] });
         }
         const plateScale = Math.max(0.5, Math.min(6.0, state.cymaticScale || 1.0));
-        chladniModal = computeLorentzianPlateModes(state.cymaticGeometry, tones, plateScale);
+        const rawModal = computeLorentzianPlateModes(state.cymaticGeometry, tones, plateScale);
+        const frameDtSec = dtMs > 0 && dtMs < 150 ? dtMs / 1000 : 1 / 60;
+        chladniMorph = this.chladniMorpher.update(rawModal, frameDtSec);
       }
       const sandRes =
-        runSandParticles && chladniModal
-          ? this.stepSandParticles(state, shaderTime, chladniModal)
+        runSandParticles && chladniMorph
+          ? this.stepSandParticles(state, shaderTime, chladniMorph)
           : null;
 
       // Decay frequency-sweep / Plate Scale agitation after sand particles consume it
@@ -3224,12 +3400,19 @@ export class HolographicVisualEngine {
           gl.uniform1f(u.uBeatHz, state.modHz);
           gl.uniform1f(u.uCymaticOverlay, Math.max(0, Math.min(1, state.cymaticOverlay)));
           gl.uniform1i(u.uCymaticMedium, state.cymaticMedium === 'sand' ? 1 : 0);
-          gl.uniform1i(u.uCymaticGeom, state.cymaticGeometry === 'square' ? 1 : 0);
+          gl.uniform1i(
+            u.uCymaticGeom,
+            state.cymaticGeometry === 'square' ? 1 : state.cymaticGeometry === 'polar' ? 2 : 0
+          );
+          gl.uniform1i(u.uPlateFinish, state.cymaticPlateFinish === 'copper-gold' ? 1 : 0);
           gl.uniform1f(u.uCymaticScale, Math.max(0.5, Math.min(6.0, state.cymaticScale || 1.0)));
           gl.uniform1f(u.uMusicRipple, this.smoothedMusicDrive);
-          if (chladniModal) {
-            gl.uniform4fv(u.uChladniModes, chladniModal.uniformVec4s);
-            gl.uniform1f(u.uResonanceSharpness, chladniModal.resonanceSharpness);
+          if (chladniMorph) {
+            gl.uniform4fv(u.uPrevModes, chladniMorph.prevModes);
+            gl.uniform4fv(u.uNextModes, chladniMorph.nextModes);
+            gl.uniform1f(u.uMorphT, chladniMorph.morphT);
+            gl.uniform1f(u.uMorphAgitation, chladniMorph.morphAgitation);
+            gl.uniform1f(u.uResonanceSharpness, chladniMorph.resonanceSharpness);
           }
           gl.uniform1i(u.uSimIsFloat, sim?.isFloat ? 1 : 0);
           gl.uniform1f(u.uWaveGridSize, sim?.gridSize ?? WAVE_GRID_SIZE);

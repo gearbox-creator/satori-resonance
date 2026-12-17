@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   Bell,
@@ -32,6 +32,7 @@ import {
   INTENTION_FILTERS,
   SCHUMANN_AUDIBLE_CARRIER_HZ,
   SCHUMANN_MOD_HZ,
+  evaluateAutoLightJourney,
   evaluateEntrainmentHz,
   getBrainwaveBand,
   getEffectiveToneLayers,
@@ -155,10 +156,12 @@ function formatClock(sec: number): string {
   return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
 }
 
-function isDesktopViewport(): boolean {
-  if (typeof window === 'undefined') return true;
-  return window.innerWidth >= 768;
-}
+export const DEFAULT_DRAWER_STATES = {
+  library: false,
+  audioBed: false,
+  builder: false,
+  studio: false,
+} as const;
 
 export const MeditationPlayerTab: React.FC<MeditationPlayerTabProps> = ({
   config,
@@ -201,11 +204,41 @@ export const MeditationPlayerTab: React.FC<MeditationPlayerTabProps> = ({
   isFullscreenVisualizer,
   onSetFullscreenVisualizer,
 }) => {
-  // Smart mobile-first defaults: on mobile (<768px), collapse secondary accordions so screen stays serene & scannable
-  const [libraryOpen, setLibraryOpen] = useState(true);
-  const [audioBedOpen, setAudioBedOpen] = useState<boolean>(() => isDesktopViewport());
-  const [builderOpen, setBuilderOpen] = useState<boolean>(() => isDesktopViewport());
-  const [studioOpen, setStudioOpen] = useState(false);
+  // Clean initial launch: all 4 accordion drawers collapsed by default across desktop & mobile
+  const [libraryOpen, setLibraryOpen] = useState<boolean>(DEFAULT_DRAWER_STATES.library);
+  const [audioBedOpen, setAudioBedOpen] = useState<boolean>(DEFAULT_DRAWER_STATES.audioBed);
+  const [builderOpen, setBuilderOpen] = useState<boolean>(DEFAULT_DRAWER_STATES.builder);
+  const [studioOpen, setStudioOpen] = useState<boolean>(DEFAULT_DRAWER_STATES.studio);
+
+  // Smooth 2 Hz animation clock for the Visual Hue swatch & readout while Auto Light Journey is visible
+  const [journeyClockSec, setJourneyClockSec] = useState<number>(() => performance.now() / 1000);
+  useEffect(() => {
+    if (!studioOpen || !config.autoLightJourney) return;
+    const id = window.setInterval(() => setJourneyClockSec(performance.now() / 1000), 400);
+    return () => window.clearInterval(id);
+  }, [studioOpen, config.autoLightJourney]);
+
+  const liveLightJourney = useMemo(() => {
+    const progress = config.durationSec > 0 ? Math.min(1, elapsedSec / config.durationSec) : 0;
+    return evaluateAutoLightJourney(config.entrainmentCurve, progress, {
+      brainwaveState: config.brainwaveState,
+      timeSec: isPlaying ? elapsedSec : journeyClockSec,
+      breath01: breath.value01,
+      breathActive: breath.active,
+    });
+  }, [
+    config.entrainmentCurve,
+    config.durationSec,
+    config.brainwaveState,
+    elapsedSec,
+    isPlaying,
+    journeyClockSec,
+    breath.value01,
+    breath.active,
+  ]);
+  const displayedHueDeg = config.autoLightJourney
+    ? Math.round(liveLightJourney.hueDeg)
+    : Math.round(config.baseHue);
 
   const [intentionFilter, setIntentionFilter] = useState<IntentionCategoryFilter>('all');
   const [customHzInput, setCustomHzInput] = useState(String(config.carrierHz));
@@ -504,35 +537,37 @@ export const MeditationPlayerTab: React.FC<MeditationPlayerTabProps> = ({
           />
         </div>
 
-        {/* State of Mind (5 Brainwave Pills + Dynamic Drift Toggle) */}
-        <div className="mt-4 flex flex-col gap-2.5 rounded-xl border border-slate-800/80 bg-slate-950/60 p-3 sm:flex-row sm:items-center sm:justify-between">
-          <div className="no-scrollbar flex flex-nowrap items-center gap-1.5 overflow-x-auto sm:flex-wrap sm:overflow-visible">
-            <span className="mr-1 shrink-0 text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
+        {/* State of Mind (Wrapped Multi-Row Pill Grid + Dynamic Drift Toggle) */}
+        <div className="mt-4 flex flex-col gap-2.5 rounded-xl border border-slate-700/60 bg-slate-900/55 p-3 shadow-inner sm:flex-row sm:items-center sm:justify-between">
+          <div className="space-y-2 sm:flex sm:flex-wrap sm:items-center sm:gap-1.5 sm:space-y-0">
+            <span className="block shrink-0 text-[10px] font-semibold tracking-wider text-slate-400 uppercase sm:mr-1 sm:inline">
               State of Mind
             </span>
-            {BRAINWAVE_BANDS.map((band) => {
-              const active = config.brainwaveState === band.id;
-              return (
-                <button
-                  key={band.id}
-                  type="button"
-                  onClick={() => handleSelectBrainwaveState(band.id)}
-                  title={`${band.description} (keeps your carrier Hz & soundscape)`}
-                  className={`inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium transition ${
-                    active
-                      ? 'bg-slate-800 text-white ring-1 ring-amber-400/60 shadow-sm'
-                      : 'border border-slate-800 bg-slate-900/60 text-slate-400 hover:border-slate-600 hover:text-slate-200'
-                  }`}
-                >
-                  <span className="h-2 w-2 rounded-full" style={{ backgroundColor: band.accentHex }} />
-                  <span>{band.label}</span>
-                  <span className="font-mono text-[10px] text-slate-400">{band.range}</span>
-                </button>
-              );
-            })}
+            <div className="flex flex-wrap items-center gap-1.5">
+              {BRAINWAVE_BANDS.map((band) => {
+                const active = config.brainwaveState === band.id;
+                return (
+                  <button
+                    key={band.id}
+                    type="button"
+                    onClick={() => handleSelectBrainwaveState(band.id)}
+                    title={`${band.description} (keeps your carrier Hz & soundscape)`}
+                    className={`inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium transition ${
+                      active
+                        ? 'bg-slate-800 text-white ring-1 ring-amber-400/60 shadow-sm'
+                        : 'border border-slate-800 bg-slate-950/70 text-slate-400 hover:border-slate-600 hover:text-slate-200'
+                    }`}
+                  >
+                    <span className="h-2 w-2 rounded-full" style={{ backgroundColor: band.accentHex }} />
+                    <span>{band.label}</span>
+                    <span className="font-mono text-[10px] text-slate-400">{band.range}</span>
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
-          <label className="inline-flex min-h-[36px] shrink-0 cursor-pointer items-center gap-2 rounded-full border border-slate-800 bg-slate-900/80 px-3 py-1.5 text-xs text-slate-200 transition hover:border-cyan-400/40">
+          <label className="inline-flex min-h-[36px] shrink-0 cursor-pointer items-center justify-center gap-2 self-start rounded-full border border-slate-700/80 bg-slate-950/80 px-3 py-1.5 text-xs text-slate-200 transition hover:border-cyan-400/40 sm:self-auto">
             <input
               type="checkbox"
               checked={config.dynamicDrift}
@@ -559,7 +594,7 @@ export const MeditationPlayerTab: React.FC<MeditationPlayerTabProps> = ({
       >
         <div className="space-y-4">
           <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
-            <div className="no-scrollbar flex flex-nowrap items-center gap-1.5 overflow-x-auto sm:flex-wrap sm:overflow-visible">
+            <div className="flex flex-wrap items-center gap-1.5">
               {INTENTION_FILTERS.map((f) => {
                 const active = intentionFilter === f.id;
                 const label =
@@ -1232,26 +1267,60 @@ export const MeditationPlayerTab: React.FC<MeditationPlayerTabProps> = ({
               </label>
             ))}
 
-            <label className="space-y-1.5 rounded-xl border border-slate-800/80 bg-slate-950/50 p-3 text-xs">
-              <div className="flex items-center justify-between text-slate-400">
+            <div className="space-y-2 rounded-xl border border-slate-800/80 bg-slate-950/50 p-3 text-xs">
+              <div className="flex items-center justify-between gap-2 text-slate-400">
                 <span>Visual Hue</span>
                 <span className="inline-flex items-center gap-1.5 font-mono text-slate-200">
                   <span
-                    className="inline-block h-3 w-3 rounded-full"
-                    style={{ backgroundColor: `hsl(${config.baseHue}, 90%, 55%)` }}
+                    className="inline-block h-3 w-3 rounded-full ring-1 ring-white/25 transition-colors duration-300"
+                    style={{ backgroundColor: `hsl(${displayedHueDeg}, 90%, 55%)` }}
                   />
-                  {config.baseHue}°
+                  {displayedHueDeg}°
                 </span>
               </div>
               <input
                 type="range"
+                aria-label="Visual Hue"
                 min={0}
                 max={359}
-                value={config.baseHue}
-                onChange={(e) => onChangeConfig((p) => ({ ...p, baseHue: Number(e.target.value) }))}
+                value={displayedHueDeg}
+                onChange={(e) =>
+                  onChangeConfig((p) => ({
+                    ...p,
+                    baseHue: Number(e.target.value),
+                    autoLightJourney: false,
+                  }))
+                }
                 className="w-full"
               />
-            </label>
+              <div className="flex items-center justify-between gap-1.5 pt-0.5">
+                <button
+                  type="button"
+                  aria-pressed={Boolean(config.autoLightJourney)}
+                  onClick={() =>
+                    onChangeConfig((p) => ({
+                      ...p,
+                      autoLightJourney: !p.autoLightJourney,
+                      baseHue: p.autoLightJourney ? Math.round(liveLightJourney.hueDeg) : p.baseHue,
+                    }))
+                  }
+                  className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-semibold transition ${
+                    config.autoLightJourney
+                      ? 'bg-gradient-to-r from-amber-400/25 to-cyan-400/25 text-amber-100 ring-1 ring-amber-400/55 shadow-sm shadow-amber-500/10'
+                      : 'border border-slate-700/80 bg-slate-900 text-slate-400 hover:border-slate-500 hover:text-slate-200'
+                  }`}
+                  title="Automatically evolve hue, warmth, and luminance across Ramp-In, Hold, and Return"
+                >
+                  <Sparkles className="h-2.5 w-2.5 text-amber-300" />
+                  Auto Light Journey
+                </button>
+                {config.autoLightJourney && (
+                  <span className="font-mono text-[10px] text-cyan-300/90">
+                    {liveLightJourney.stageLabel}
+                  </span>
+                )}
+              </div>
+            </div>
           </div>
 
           {/* 5. Preset Save / Load (localStorage + JSON) */}

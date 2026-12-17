@@ -12,7 +12,8 @@ export type VisualShaderMode =
 export type VisualFlowSpeed = 'slow' | 'medium' | 'deep';
 export type SacredGeometryForm = 'flower' | 'merkaba' | 'tree' | 'cycle';
 export type CymaticMedium = 'water' | 'sand' | 'fractal' | 'quantum';
-export type CymaticGeometry = 'circle' | 'square';
+export type CymaticGeometry = 'circle' | 'polar' | 'square';
+export type CymaticPlateFinish = 'obsidian-brass' | 'copper-gold';
 export type VisualPaletteId =
   | 'sync'
   | 'prism'
@@ -120,6 +121,7 @@ export interface SessionConfig {
   sacredGeometryForm: SacredGeometryForm;
   cymaticMedium: CymaticMedium;
   cymaticGeometry: CymaticGeometry;
+  cymaticPlateFinish: CymaticPlateFinish;
   cymaticMusicRipples: boolean;
   cymaticScale: number;           // 0.5..6.0 virtual plate scale / zoom
   cymaticAutoScale: boolean;      // seamless meditative 0.85x..4.2x cosine scale breathing
@@ -129,6 +131,7 @@ export interface SessionConfig {
   visualAutoMorph: boolean;
   cymaticOverlay: number;         // 0..1 optional standing-wave overlay in Fractal mode
   baseHue: number;
+  autoLightJourney: boolean;      // stage-based automatic hue/warmth/luminance journey
   visualPulseDepth: number;
 }
 
@@ -419,6 +422,7 @@ export const DEFAULT_SESSION_CONFIG: SessionConfig = {
   sacredGeometryForm: 'flower',
   cymaticMedium: 'water',
   cymaticGeometry: 'circle',
+  cymaticPlateFinish: 'obsidian-brass',
   cymaticMusicRipples: true,
   cymaticScale: 1.0,
   cymaticAutoScale: false,
@@ -428,6 +432,7 @@ export const DEFAULT_SESSION_CONFIG: SessionConfig = {
   visualAutoMorph: false,
   cymaticOverlay: 0,
   baseHue: 184,
+  autoLightJourney: true,
   visualPulseDepth: 0.22,
 };
 
@@ -767,4 +772,103 @@ export function evaluateEntrainmentHz(
   }
 
   return Math.max(0.5, drifted);
+}
+
+export interface AutoLightJourneyFrame {
+  hueDeg: number;
+  saturation01: number;
+  luminance01: number;
+  stage: 'ramp-in' | 'hold' | 'return';
+  stageLabel: string;
+}
+
+function lerpHueShortest(fromDeg: number, toDeg: number, t: number): number {
+  const clamped = Math.max(0, Math.min(1, t));
+  const delta = ((toDeg - fromDeg + 540) % 360) - 180;
+  return (((fromDeg + delta * clamped) % 360) + 360) % 360;
+}
+
+/**
+ * Evaluate the Laxman-inspired stage-based Auto Light Journey across a session's
+ * Start (Ramp-In) -> Target (Hold) -> Return entrainment curve:
+ *   - Ramp-In: warm amber/gold settling (38°) gently cooling into the band's resonance anchor
+ *   - Hold: deep resonant palette drift (indigo/violet/emerald/cyan) with slow continuous breathing
+ *   - Return: soft radiant sunrise/cyan awakening (or serene Fade-to-Black cooling for Delta/Sleep)
+ */
+export function evaluateAutoLightJourney(
+  curve: EntrainmentCurve,
+  progress01: number,
+  options: {
+    brainwaveState: BrainwaveStateId;
+    timeSec?: number;
+    breath01?: number;
+    breathActive?: boolean;
+  }
+): AutoLightJourneyFrame {
+  const p = Math.max(0, Math.min(1, progress01));
+  const totalPct = Math.max(1, curve.rampInPct + curve.holdPct + curve.rampOutPct);
+  const rIn = curve.rampInPct / totalPct;
+  const holdEnd = (curve.rampInPct + curve.holdPct) / totalPct;
+  const timeSec = options.timeSec ?? 0;
+  const breathGlow = options.breathActive ? ((options.breath01 ?? 0.5) - 0.5) * 0.08 : 0;
+
+  // Per-brainwave resonant color palettes (arrival warm amber -> hold sanctuary A/B -> return awakening)
+  const paletteByBand: Record<
+    BrainwaveStateId,
+    { settleHue: number; holdHueA: number; holdHueB: number; returnHue: number; sleepFade: boolean }
+  > = {
+    delta: { settleHue: 34, holdHueA: 244, holdHueB: 268, returnHue: 232, sleepFade: true },
+    theta: { settleHue: 38, holdHueA: 268, holdHueB: 174, returnHue: 46, sleepFade: false },
+    alpha: { settleHue: 40, holdHueA: 162, holdHueB: 214, returnHue: 192, sleepFade: false },
+    beta: { settleHue: 38, holdHueA: 202, holdHueB: 168, returnHue: 44, sleepFade: false },
+    gamma: { settleHue: 42, holdHueA: 288, holdHueB: 194, returnHue: 186, sleepFade: false },
+  };
+  const pal = paletteByBand[options.brainwaveState] ?? paletteByBand.alpha;
+
+  // Slow continuous incommensurate hue drift so visuals feel alive even during steady hold
+  const slowDrift =
+    8.5 * Math.sin(timeSec * 0.042 + p * Math.PI * 2) +
+    4.5 * Math.cos(timeSec * 0.027 * 1.61803398875);
+
+  let hueDeg: number;
+  let saturation01: number;
+  let luminance01: number;
+  let stage: AutoLightJourneyFrame['stage'];
+  let stageLabel: string;
+
+  if (rIn > 0 && p < rIn) {
+    stage = 'ramp-in';
+    stageLabel = 'Ramp-In';
+    const t = p / rIn;
+    const ease = 0.5 - 0.5 * Math.cos(Math.PI * t);
+    hueDeg = lerpHueShortest(pal.settleHue, pal.holdHueA, ease) + slowDrift * 0.45;
+    saturation01 = 0.84 + 0.10 * ease;
+    luminance01 = 0.92 - 0.06 * ease;
+  } else if (p <= holdEnd || holdEnd >= 1) {
+    stage = 'hold';
+    stageLabel = 'Hold';
+    const holdSpan = Math.max(0.001, holdEnd - rIn);
+    const u = (p - rIn) / holdSpan;
+    const wave = 0.5 - 0.5 * Math.cos(Math.PI * 2 * u * 0.75);
+    hueDeg = lerpHueShortest(pal.holdHueA, pal.holdHueB, wave) + slowDrift;
+    saturation01 = 0.94;
+    luminance01 = 0.86 + 0.06 * Math.sin(u * Math.PI);
+  } else {
+    stage = 'return';
+    stageLabel = pal.sleepFade ? 'Sleep Fade' : 'Return';
+    const t = (p - holdEnd) / Math.max(0.0001, 1 - holdEnd);
+    const ease = 0.5 - 0.5 * Math.cos(Math.PI * t);
+    const holdExitHue = lerpHueShortest(pal.holdHueA, pal.holdHueB, 0.5 - 0.5 * Math.cos(Math.PI * 1.5));
+    hueDeg = lerpHueShortest(holdExitHue, pal.returnHue, ease) + slowDrift * (1 - ease * 0.6);
+    saturation01 = pal.sleepFade ? 0.86 - 0.16 * ease : 0.90 - 0.06 * ease;
+    luminance01 = pal.sleepFade ? 0.84 - 0.48 * ease : 0.88 + 0.12 * ease;
+  }
+
+  return {
+    hueDeg: ((hueDeg % 360) + 360) % 360,
+    saturation01: Math.max(0.55, Math.min(1, saturation01)),
+    luminance01: Math.max(0.28, Math.min(1, luminance01 + breathGlow)),
+    stage,
+    stageLabel,
+  };
 }
