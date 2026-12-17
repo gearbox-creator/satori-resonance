@@ -15,6 +15,7 @@ import {
 import {
   DEFAULT_SESSION_CONFIG,
   getBrainwaveBand,
+  withSingleCarrierTone,
   type BreathPacerState,
   type SessionConfig,
   type VisualShaderMode,
@@ -150,6 +151,7 @@ export function App() {
   const [highContrastOptIn, setHighContrastOptIn] = useState(false);
   const [showSafetyModal, setShowSafetyModal] = useState(false);
   const [showIosInstallHint, setShowIosInstallHint] = useState(false);
+  const [studioImportNonce, setStudioImportNonce] = useState(0);
 
   // Mindful Minutes local tracking
   const [mindfulSeconds, setMindfulSeconds] = useState<number>(() => {
@@ -349,7 +351,7 @@ export function App() {
         durationSec: suite.durationSec,
         ...(options.matchHzAndVisuals
           ? {
-              carrierHz: suite.carrierHz ?? config.carrierHz,
+              ...(suite.carrierHz ? withSingleCarrierTone(config, suite.carrierHz) : {}),
               brainwaveState: suite.brainwaveState ?? config.brainwaveState,
               baseHue: suite.baseHue ?? band?.hue ?? config.baseHue,
               visualMode: suite.visualMode ?? config.visualMode,
@@ -452,19 +454,69 @@ export function App() {
     });
   }, []);
 
-  const handleCopyShareLink = useCallback(() => {
-    const hash = encodePresetHash(config);
-    const url = `${window.location.origin}${window.location.pathname}${hash}`;
-    window.history.replaceState(null, '', hash);
-    if (navigator.clipboard?.writeText) {
-      navigator.clipboard
-        .writeText(url)
-        .then(() => showToast('Copied shareable recipe link to clipboard!'))
-        .catch(() => showToast('Recipe link updated in browser address bar.'));
-    } else {
-      showToast('Recipe link updated in browser address bar.');
-    }
-  }, [config, showToast]);
+  const handleCopyShareLink = useCallback(
+    (overrideConfig?: SessionConfig) => {
+      const target = overrideConfig ?? config;
+      const hash = encodePresetHash(target);
+      const url = `${window.location.origin}${window.location.pathname}${hash}`;
+      window.history.replaceState(null, '', hash);
+      if (navigator.clipboard?.writeText) {
+        navigator.clipboard
+          .writeText(url)
+          .then(() => showToast(`Copied shareable link for "${target.name}"!`))
+          .catch(() => showToast('Recipe link updated in browser address bar.'));
+      } else {
+        showToast('Recipe link updated in browser address bar.');
+      }
+    },
+    [config, showToast]
+  );
+
+  const handlePlayCustomSession = useCallback(
+    (sessionCfg: SessionConfig) => {
+      const normalized: SessionConfig = {
+        ...DEFAULT_SESSION_CONFIG,
+        ...sessionCfg,
+        entrainmentCurve: {
+          ...DEFAULT_SESSION_CONFIG.entrainmentCurve,
+          ...sessionCfg.entrainmentCurve,
+        },
+      };
+      setConfig(normalized);
+      setElapsedSec(0);
+      setIsPlaying(true);
+      void sharedAudioEngine.start(
+        { ...normalized, masterVolume: isMuted ? 0 : normalized.masterVolume },
+        0,
+        () => {
+          setIsPlaying(false);
+          setElapsedSec(0);
+          setGrounding(INITIAL_GROUNDING);
+        }
+      );
+      showToast(`Playing "${normalized.name}"`);
+    },
+    [isMuted, showToast]
+  );
+
+  const handleSendToAvsStudio = useCallback(
+    (sessionCfg: SessionConfig) => {
+      if (!avsStudioUnlocked) return;
+      const normalized: SessionConfig = {
+        ...DEFAULT_SESSION_CONFIG,
+        ...sessionCfg,
+        entrainmentCurve: {
+          ...DEFAULT_SESSION_CONFIG.entrainmentCurve,
+          ...sessionCfg.entrainmentCurve,
+        },
+      };
+      setConfig(normalized);
+      setStudioImportNonce((n) => n + 1);
+      setActiveTab('studio');
+      showToast(`Sent "${normalized.name}" to AVS Studio (.lax)`);
+    },
+    [avsStudioUnlocked, showToast]
+  );
 
   // Global Keyboard Shortcuts (Space, F, G, M, 1–8) — ignored inside inputs/textareas/selects
   useEffect(() => {
@@ -661,7 +713,10 @@ export function App() {
             <img
               src="/icon-192.png"
               alt="Satori Resonance"
-              className="h-9 w-9 rounded-xl border border-amber-400/30 shadow-md shadow-amber-500/10"
+              width={40}
+              height={40}
+              decoding="async"
+              className="h-10 w-10 shrink-0 rounded-xl border border-amber-400/35 bg-[#07090f] object-cover shadow-lg shadow-cyan-500/15 ring-1 ring-cyan-400/20"
             />
             <div>
               <div className="flex flex-wrap items-center gap-2">
@@ -812,6 +867,9 @@ export function App() {
             favoriteIds={favoriteIds}
             onToggleFavorite={handleToggleFavorite}
             onCopyShareLink={handleCopyShareLink}
+            onPlayCustomSession={handlePlayCustomSession}
+            avsStudioUnlocked={avsStudioUnlocked}
+            onSendToAvsStudio={handleSendToAvsStudio}
             playerCardRef={playerCardRef}
             highContrastOptIn={highContrastOptIn}
             onRequestHighContrastOptIn={() => setShowSafetyModal(true)}
@@ -830,6 +888,7 @@ export function App() {
           >
             <LazyLaxmanStudioTab
               config={config}
+              importSyncNonce={studioImportNonce}
               localClips={localClips}
               localTrack={localTrack}
               stitchCrossfadeSec={stitchCrossfadeSec}

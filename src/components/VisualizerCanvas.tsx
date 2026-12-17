@@ -3,15 +3,21 @@ import {
   Bell,
   ChevronDown,
   ChevronUp,
+  Circle,
+  Droplets,
   EyeOff,
   Maximize2,
   Minimize2,
+  Music,
+  Orbit,
   Pause,
   Play,
+  RotateCcw,
   ShieldAlert,
   Shuffle,
   SlidersHorizontal,
   Sparkles,
+  Square as SquareIcon,
   Sun,
   Wind,
 } from 'lucide-react';
@@ -19,6 +25,8 @@ import {
   BREATH_PACER_MODES,
   type BreathPacerMode,
   type BreathPacerState,
+  type CymaticGeometry,
+  type CymaticMedium,
   type SacredGeometryForm,
   type SessionConfig,
   type VisualFlowSpeed,
@@ -50,11 +58,17 @@ interface VisualizerCanvasProps {
         SessionConfig,
         | 'visualMode'
         | 'sacredGeometryForm'
+        | 'cymaticMedium'
+        | 'cymaticGeometry'
+        | 'cymaticScale'
+        | 'cymaticAutoScale'
+        | 'cymaticMusicRipples'
         | 'visualPulseDepth'
         | 'visualSymmetry'
         | 'visualFlowSpeed'
         | 'visualPalette'
         | 'visualAutoMorph'
+        | 'cymaticOverlay'
         | 'breathPacer'
         | 'breathPhaseChime'
       >
@@ -149,6 +163,24 @@ const COLOR_PALETTES: Array<{ id: VisualPaletteId; label: string }> = [
   { id: 'solar-amber', label: 'Solar Amber' },
 ];
 
+const AUTO_SCALE_MID = 2.525;
+const AUTO_SCALE_AMP = 1.675; // seamless cosine breathing between 0.85x and 4.20x
+const AUTO_SCALE_PERIOD_SEC = 100.0; // slow meditative ~100s cycle with calm peak dwell
+
+/** Smooth peak-dwelling wave shaping on c = cos(theta) in [-1, 1] (3.25x flatter near peaks). */
+function dwellCosShape(c: number): number {
+  return 1.3 * c - 0.3 * c * c * c;
+}
+
+function invertDwellCosShape(target: number): number {
+  let c = Math.max(-1, Math.min(1, target));
+  for (let i = 0; i < 4; i++) {
+    const err = dwellCosShape(c) - target;
+    c = Math.max(-1, Math.min(1, c - err / (1.3 - 0.9 * c * c)));
+  }
+  return c;
+}
+
 function formatMiniClock(sec: number): string {
   const s = Math.max(0, Math.floor(sec));
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
@@ -170,8 +202,43 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const latestPropsRef = useRef({ config, visualOverride, highContrastOptIn, isFullscreen });
-  latestPropsRef.current = { config, visualOverride, highContrastOptIn, isFullscreen };
+  const [scatterSandNonce, setScatterSandNonce] = useState(0);
+  const [liveAutoScale, setLiveAutoScale] = useState<number | null>(null);
+  const autoScaleRef = useRef({
+    wasEnabled: false,
+    startTimeMs: 0,
+    startRaw: 1.0,
+    phase0: Math.acos((AUTO_SCALE_MID - 1.0) / AUTO_SCALE_AMP),
+    currentScale: 1.0,
+    lastUiSyncMs: 0,
+  });
+  const quantumOrbitRef = useRef({
+    yaw: 0.45,
+    pitch: 0.28,
+    velYaw: 0,
+    velPitch: 0,
+    dragging: false,
+    pointerId: -1,
+    lastX: 0,
+    lastY: 0,
+    autoOrbit: true,
+    lastFrameMs: typeof performance !== 'undefined' ? performance.now() : 0,
+    lastTapMs: 0,
+  });
+  const latestPropsRef = useRef({
+    config,
+    visualOverride,
+    highContrastOptIn,
+    isFullscreen,
+    scatterSandNonce,
+  });
+  latestPropsRef.current = {
+    config,
+    visualOverride,
+    highContrastOptIn,
+    isFullscreen,
+    scatterSandNonce,
+  };
 
   // Pure Fullscreen auto-hide cursor (2.0s), floating pill (2.5s), and opt-in breath halo
   const [fsPillVisible, setFsPillVisible] = useState(false);
@@ -211,6 +278,7 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
           visualOverride: ov,
           highContrastOptIn: optIn,
           isFullscreen: fs,
+          scatterSandNonce: scatterNonce,
         } = latestPropsRef.current;
         const telemetry = sharedAudioEngine.getPlaybackTelemetry(cfg);
         const baseHue = ov?.hueDeg ?? cfg.baseHue;
@@ -225,20 +293,98 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
           effectivePulseDepth = cfg.visualPulseDepth * Math.max(0, 1 - gp * 1.15);
         }
 
+        const activeTones = telemetry.activeTones;
+        const toneHz: [number, number, number, number] = [
+          activeTones[0]?.hz ?? cfg.carrierHz,
+          activeTones[1]?.hz ?? 0,
+          activeTones[2]?.hz ?? 0,
+          activeTones[3]?.hz ?? 0,
+        ];
+        const toneAmp: [number, number, number, number] = [
+          activeTones[0]?.amp ?? 1,
+          activeTones[1]?.amp ?? 0,
+          activeTones[2]?.amp ?? 0,
+          activeTones[3]?.amp ?? 0,
+        ];
+
+        const orb = quantumOrbitRef.current;
+        const nowOrbMs = performance.now();
+        const dtOrb = Math.min(0.05, Math.max(0.001, (nowOrbMs - orb.lastFrameMs) / 1000));
+        orb.lastFrameMs = nowOrbMs;
+        if (!orb.dragging) {
+          orb.yaw += orb.velYaw;
+          orb.pitch = Math.max(-1.25, Math.min(1.25, orb.pitch + orb.velPitch));
+          orb.velYaw *= 0.92;
+          orb.velPitch *= 0.92;
+          if (Math.abs(orb.velYaw) < 0.00005) orb.velYaw = 0;
+          if (Math.abs(orb.velPitch) < 0.00005) orb.velPitch = 0;
+          if (orb.autoOrbit) {
+            orb.yaw += 0.24 * dtOrb;
+            const targetPitch = 0.26 + 0.14 * Math.sin(telemetry.audioCurrentTime * 0.18);
+            orb.pitch += (targetPitch - orb.pitch) * Math.min(1, dtOrb * 2.2);
+          }
+        }
+
+        const autoScaleEnabled = Boolean(cfg.cymaticAutoScale);
+        const manualScale = cfg.cymaticScale ?? 1.0;
+        const as = autoScaleRef.current;
+        let effectiveCymaticScale = manualScale;
+        if (autoScaleEnabled) {
+          if (!as.wasEnabled) {
+            as.wasEnabled = true;
+            as.startTimeMs = nowOrbMs;
+            as.startRaw = manualScale;
+            const norm = Math.max(-1, Math.min(1, (AUTO_SCALE_MID - manualScale) / AUTO_SCALE_AMP));
+            as.phase0 = Math.acos(invertDwellCosShape(norm));
+            as.currentScale = manualScale;
+            as.lastUiSyncMs = 0;
+          }
+          const elapsedSec = Math.max(0, (nowOrbMs - as.startTimeMs) / 1000);
+          const rawCos = Math.cos((Math.PI * 2 * elapsedSec) / AUTO_SCALE_PERIOD_SEC + as.phase0);
+          const waveScale = AUTO_SCALE_MID - AUTO_SCALE_AMP * dwellCosShape(rawCos);
+          const entry = Math.min(1, elapsedSec / 2.0);
+          const entryEase = 0.5 - 0.5 * Math.cos(Math.PI * entry);
+          effectiveCymaticScale = as.startRaw + (waveScale - as.startRaw) * entryEase;
+          as.currentScale = effectiveCymaticScale;
+          if (nowOrbMs - as.lastUiSyncMs >= 110) {
+            as.lastUiSyncMs = nowOrbMs;
+            const rounded = Number(effectiveCymaticScale.toFixed(2));
+            setLiveAutoScale((prev) => (prev === rounded ? prev : rounded));
+          }
+        } else {
+          if (as.wasEnabled) {
+            as.wasEnabled = false;
+            setLiveAutoScale(null);
+          }
+          as.currentScale = manualScale;
+        }
+
         return {
           mode: cfg.visualMode,
           sacredForm: cfg.sacredGeometryForm,
+          cymaticMedium: cfg.cymaticMedium ?? 'water',
+          cymaticGeometry: cfg.cymaticGeometry ?? 'circle',
+          cymaticScale: effectiveCymaticScale,
+          cymaticMusicRipples: cfg.cymaticMusicRipples !== false,
+          musicRippleSample: telemetry.musicRippleSample,
+          scatterSandNonce: scatterNonce,
+          quantumOrbitYaw: orb.yaw,
+          quantumOrbitPitch: orb.pitch,
           symmetry: cfg.visualSymmetry,
           flowSpeed: cfg.visualFlowSpeed,
           palette: cfg.visualPalette,
           autoMorph: cfg.visualAutoMorph,
+          cymaticOverlay: cfg.cymaticOverlay ?? 0,
           isFullscreen: fs,
           hueDeg: effectiveHue,
           saturation01: ov?.saturation01 ?? 1.0,
           value01: telemetry.grounding.active
             ? Math.max(0.06, (ov?.value01 ?? 1.0) * (1 - Math.max(0, (telemetry.grounding.progress01 - 0.65) / 0.35)))
             : ov?.value01 ?? 1.0,
-          carrierHz: cfg.carrierHz,
+          carrierHz: toneHz[0],
+          toneHz,
+          toneAmp,
+          toneCount: Math.max(1, Math.min(4, activeTones.length)),
           modHz: ov?.modHz ?? telemetry.currentModHz,
           audioCurrentTime: telemetry.audioCurrentTime,
           progress01: telemetry.progress01,
@@ -339,6 +485,74 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
     onSetFullscreen?.(false);
   };
 
+  const isQuantumActive =
+    config.visualMode === 'cymatic' && (config.cymaticMedium ?? 'water') === 'quantum';
+
+  const handleQuantumPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!isQuantumActive) return;
+    const orb = quantumOrbitRef.current;
+    const now = performance.now();
+    // Double-tap on touch smoothly returns to gentle auto-orbit
+    if (e.pointerType === 'touch' && now - orb.lastTapMs < 320) {
+      orb.autoOrbit = true;
+      orb.velYaw = 0;
+      orb.velPitch = 0;
+      orb.dragging = false;
+      orb.lastTapMs = 0;
+      return;
+    }
+    orb.lastTapMs = now;
+    orb.dragging = true;
+    orb.autoOrbit = false;
+    orb.pointerId = e.pointerId;
+    orb.lastX = e.clientX;
+    orb.lastY = e.clientY;
+    orb.velYaw = 0;
+    orb.velPitch = 0;
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore if capture unsupported
+    }
+  };
+
+  const handleQuantumPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!isQuantumActive) return;
+    const orb = quantumOrbitRef.current;
+    if (!orb.dragging || orb.pointerId !== e.pointerId) return;
+    const dx = e.clientX - orb.lastX;
+    const dy = e.clientY - orb.lastY;
+    orb.lastX = e.clientX;
+    orb.lastY = e.clientY;
+    orb.yaw += dx * 0.0075;
+    orb.pitch = Math.max(-1.25, Math.min(1.25, orb.pitch + dy * 0.0065));
+    orb.velYaw = dx * 0.0042;
+    orb.velPitch = dy * 0.0036;
+  };
+
+  const handleQuantumPointerEnd = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const orb = quantumOrbitRef.current;
+    if (!orb.dragging || orb.pointerId !== e.pointerId) return;
+    orb.dragging = false;
+    orb.pointerId = -1;
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleQuantumDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (!isQuantumActive) return;
+    e.stopPropagation();
+    const orb = quantumOrbitRef.current;
+    orb.autoOrbit = true;
+    orb.velYaw = 0;
+    orb.velPitch = 0;
+  };
+
   return (
     <div
       ref={containerRef}
@@ -358,7 +572,19 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
             : 'relative aspect-[16/9] min-h-[260px] w-full sm:min-h-[350px]'
         }
       >
-        <canvas ref={canvasRef} className="block h-full w-full" />
+        <canvas
+          ref={canvasRef}
+          onPointerDown={handleQuantumPointerDown}
+          onPointerMove={handleQuantumPointerMove}
+          onPointerUp={handleQuantumPointerEnd}
+          onPointerCancel={handleQuantumPointerEnd}
+          onDoubleClick={handleQuantumDoubleClick}
+          className={`block h-full w-full ${
+            isQuantumActive && (!isFullscreen || !fsCursorHidden)
+              ? 'touch-none cursor-grab active:cursor-grabbing'
+              : ''
+          }`}
+        />
 
         {/* Delicate Translucent Breath Halo / Phase Cue (embedded mode, or opted-in during Fullscreen) */}
         {breath.active &&
@@ -419,6 +645,12 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
                 </span>
               )}
             </div>
+            {isQuantumActive && (
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-indigo-400/25 bg-black/55 px-2.5 py-1 text-[11px] text-indigo-200/90 backdrop-blur-md">
+                <Orbit className="h-3 w-3 text-cyan-300" />
+                Drag to orbit · Double-click to reset
+              </span>
+            )}
           </div>
         )}
 
@@ -587,6 +819,169 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
             </div>
           </div>
 
+          {/* Dedicated Compact Cymatic Sub-Row (keeps primary 8-mode bar cleanly on 1 line) */}
+          {config.visualMode === 'cymatic' && (
+            <div
+              role="group"
+              aria-label="Physical Cymatic Controls"
+              className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-cyan-400/20 bg-cyan-950/20 px-2.5 py-1.5 text-[11px]"
+            >
+              <div className="flex flex-wrap items-center gap-1.5">
+                <div className="inline-flex flex-wrap items-center rounded-full border border-cyan-400/25 bg-slate-950/75 p-0.5">
+                  {(
+                    [
+                      { id: 'water', label: 'Water Dish' },
+                      { id: 'sand', label: 'Chladni Sand' },
+                      { id: 'fractal', label: 'Cymatic Fractal' },
+                      { id: 'quantum', label: 'Quantum Field' },
+                    ] as Array<{ id: CymaticMedium; label: string }>
+                  ).map((med) => (
+                    <button
+                      key={med.id}
+                      type="button"
+                      onClick={() => onUpdateVisualConfig({ cymaticMedium: med.id })}
+                      className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-0.5 font-medium transition ${
+                        (config.cymaticMedium ?? 'water') === med.id
+                          ? med.id === 'fractal'
+                            ? 'bg-violet-400/25 text-violet-100 ring-1 ring-violet-400/55'
+                            : med.id === 'quantum'
+                              ? 'bg-indigo-400/25 text-indigo-100 ring-1 ring-indigo-400/55'
+                              : 'bg-cyan-400/25 text-cyan-100 ring-1 ring-cyan-400/50'
+                          : 'text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      {med.id === 'water' && <Droplets className="h-2.5 w-2.5" />}
+                      {med.id === 'fractal' && <Sparkles className="h-2.5 w-2.5" />}
+                      {med.id === 'quantum' && <Orbit className="h-2.5 w-2.5" />}
+                      {med.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="inline-flex items-center rounded-full border border-amber-400/25 bg-slate-950/75 p-0.5">
+                  {(
+                    [
+                      { id: 'circle', label: 'Circle' },
+                      { id: 'square', label: 'Square' },
+                    ] as Array<{ id: CymaticGeometry; label: string }>
+                  ).map((g) => (
+                    <button
+                      key={g.id}
+                      type="button"
+                      onClick={() => onUpdateVisualConfig({ cymaticGeometry: g.id })}
+                      className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-0.5 font-medium transition ${
+                        (config.cymaticGeometry ?? 'circle') === g.id
+                          ? 'bg-amber-400/25 text-amber-100 ring-1 ring-amber-400/50'
+                          : 'text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      {g.id === 'circle' ? (
+                        <Circle className="h-2.5 w-2.5" />
+                      ) : (
+                        <SquareIcon className="h-2.5 w-2.5" />
+                      )}
+                      {g.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div
+                  className="inline-flex items-center gap-1.5 rounded-full border border-slate-700/75 bg-slate-950/75 px-2.5 py-0.5 text-slate-300"
+                  title="Virtual plate size / zoom (0.5x bold primary modes to 6.0x ultra-dense fine lattices)"
+                >
+                  <span className="text-[10px] font-medium tracking-wide text-slate-400 uppercase">
+                    Scale
+                  </span>
+                  <input
+                    type="range"
+                    aria-label="Plate Scale"
+                    min={0.5}
+                    max={6.0}
+                    step={config.cymaticAutoScale ? 0.01 : 0.05}
+                    value={
+                      config.cymaticAutoScale
+                        ? (liveAutoScale ?? config.cymaticScale ?? 1.0)
+                        : (config.cymaticScale ?? 1.0)
+                    }
+                    onChange={(e) => {
+                      const nextVal = Number(e.target.value);
+                      autoScaleRef.current.currentScale = nextVal;
+                      onUpdateVisualConfig({
+                        cymaticScale: nextVal,
+                        ...(config.cymaticAutoScale ? { cymaticAutoScale: false } : {}),
+                      });
+                    }}
+                    className="w-20 cursor-pointer accent-cyan-400"
+                  />
+                  <span className="w-9 text-right font-mono text-[11px] text-cyan-200">
+                    {(config.cymaticAutoScale
+                      ? (liveAutoScale ?? config.cymaticScale ?? 1.0)
+                      : (config.cymaticScale ?? 1.0)
+                    )
+                      .toFixed(2)
+                      .replace(/0$/, '')}
+                    ×
+                  </span>
+                  <button
+                    type="button"
+                    aria-pressed={Boolean(config.cymaticAutoScale)}
+                    onClick={() => {
+                      if (config.cymaticAutoScale) {
+                        const frozen = Number(autoScaleRef.current.currentScale.toFixed(2));
+                        onUpdateVisualConfig({
+                          cymaticAutoScale: false,
+                          cymaticScale: Math.max(0.5, Math.min(6.0, frozen)),
+                        });
+                      } else {
+                        onUpdateVisualConfig({ cymaticAutoScale: true });
+                      }
+                    }}
+                    title="Seamless meditative ~100s cosine breathing between 0.85× and 4.2×"
+                    className={`rounded-full px-2 py-0.5 text-[10px] font-semibold tracking-wide transition ${
+                      config.cymaticAutoScale
+                        ? 'bg-cyan-400/25 text-cyan-100 ring-1 ring-cyan-400/60'
+                        : 'bg-slate-900/90 text-slate-400 hover:bg-slate-800 hover:text-slate-200'
+                    }`}
+                  >
+                    Auto
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateVisualConfig({
+                      cymaticMusicRipples: !(config.cymaticMusicRipples !== false),
+                    })
+                  }
+                  className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-0.5 font-medium transition ${
+                    config.cymaticMusicRipples !== false
+                      ? 'bg-emerald-400/20 text-emerald-200 ring-1 ring-emerald-400/45'
+                      : 'border border-slate-700/70 bg-slate-950/60 text-slate-400 hover:text-white'
+                  }`}
+                  title="Feed live music & soundscape energy into the physical wave dish"
+                >
+                  <Music className="h-2.5 w-2.5" />
+                  Music Ripples
+                </button>
+
+                {(config.cymaticMedium ?? 'water') === 'sand' && (
+                  <button
+                    type="button"
+                    onClick={() => setScatterSandNonce((n) => n + 1)}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-400/40 bg-amber-500/15 px-2.5 py-0.5 font-medium text-amber-200 transition hover:bg-amber-500/25"
+                    title="Re-scatter sand grains evenly across the vibrating plate"
+                  >
+                    <RotateCcw className="h-2.5 w-2.5" />
+                    Scatter Sand
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
           {/* Collapsible "Customize Visuals" Drawer (closed by default) */}
           {customizeOpen && (
             <div className="mt-2.5 space-y-3 rounded-xl border border-slate-800/80 bg-slate-950/70 p-3 text-xs">
@@ -711,6 +1106,35 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
                     )}
                   </div>
                 </div>
+
+                {/* Cymatic Geometry Overlay (for Fractal mode) */}
+                <label
+                  className="flex items-center justify-between gap-2 rounded-lg border border-slate-800/80 bg-slate-900/55 px-3 py-2 text-[11px] text-slate-300"
+                  title="Layer live resonant standing-wave cymatics softly over Holographic Fractal"
+                >
+                  <span className="truncate">
+                    Cymatic Overlay
+                    {config.visualMode !== 'fractal' && (
+                      <span className="ml-1 text-[10px] text-slate-500">(Fractal)</span>
+                    )}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      step={5}
+                      value={Math.round((config.cymaticOverlay ?? 0) * 100)}
+                      onChange={(e) =>
+                        onUpdateVisualConfig({ cymaticOverlay: Number(e.target.value) / 100 })
+                      }
+                      className="w-20 cursor-pointer"
+                    />
+                    <span className="w-8 text-right font-mono text-cyan-200">
+                      {Math.round((config.cymaticOverlay ?? 0) * 100)}%
+                    </span>
+                  </div>
+                </label>
 
                 {/* Visual Pulse + High-Contrast Safety Unlock */}
                 <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-800/80 bg-slate-900/55 px-3 py-1.5 text-[11px] text-slate-300">

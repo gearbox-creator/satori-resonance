@@ -11,6 +11,8 @@ export type VisualShaderMode =
   | 'dark';
 export type VisualFlowSpeed = 'slow' | 'medium' | 'deep';
 export type SacredGeometryForm = 'flower' | 'merkaba' | 'tree' | 'cycle';
+export type CymaticMedium = 'water' | 'sand' | 'fractal' | 'quantum';
+export type CymaticGeometry = 'circle' | 'square';
 export type VisualPaletteId =
   | 'sync'
   | 'prism'
@@ -33,12 +35,21 @@ export type ProceduralSceneKind =
 
 export type IntentionCategoryFilter =
   | 'all'
+  | 'my-sessions'
   | 'favorites'
   | 'delta'
   | 'theta'
   | 'alpha'
   | 'beta'
   | 'gamma';
+
+export interface ToneLayer {
+  id: string;
+  hz: number;       // 20..20000 Hz (Schumann 7.83 maps to 250.56 audible harmonic)
+  level: number;    // 0..1 relative mix level
+  enabled: boolean;
+  label?: string;
+}
 
 export interface SecondaryAtmosphereLayer {
   id: string;
@@ -87,6 +98,7 @@ export interface SessionConfig {
   name: string;
   durationSec: number;
   carrierHz: number;
+  toneLayers: ToneLayer[];
   voicing: VoicingMode;
   brainwaveState: BrainwaveStateId;
   dynamicDrift: boolean;
@@ -106,10 +118,16 @@ export interface SessionConfig {
   masterVolume: number;
   visualMode: VisualShaderMode;
   sacredGeometryForm: SacredGeometryForm;
+  cymaticMedium: CymaticMedium;
+  cymaticGeometry: CymaticGeometry;
+  cymaticMusicRipples: boolean;
+  cymaticScale: number;           // 0.5..6.0 virtual plate scale / zoom
+  cymaticAutoScale: boolean;      // seamless meditative 0.85x..4.2x cosine scale breathing
   visualSymmetry: number;         // 4..12
   visualFlowSpeed: VisualFlowSpeed;
   visualPalette: VisualPaletteId;
   visualAutoMorph: boolean;
+  cymaticOverlay: number;         // 0..1 optional standing-wave overlay in Fractal mode
   baseHue: number;
   visualPulseDepth: number;
 }
@@ -132,6 +150,7 @@ export const SCHUMANN_AUDIBLE_CARRIER_HZ = 250.56;
 
 export const INTENTION_FILTERS: ReadonlyArray<{ id: IntentionCategoryFilter; label: string }> = [
   { id: 'all', label: 'All (12)' },
+  { id: 'my-sessions', label: 'My Sessions' },
   { id: 'favorites', label: 'Favorites' },
   { id: 'delta', label: 'Sleep / Delta' },
   { id: 'theta', label: 'Meditation / Theta' },
@@ -331,11 +350,47 @@ export function getBrainwaveBand(id: BrainwaveStateId): BrainwaveBandProfile {
   return BRAINWAVE_BANDS.find((b) => b.id === id) ?? BRAINWAVE_BANDS[2];
 }
 
+export function getEffectiveToneLayers(config: Pick<SessionConfig, 'carrierHz' | 'toneLayers'>): ToneLayer[] {
+  if (Array.isArray(config.toneLayers) && config.toneLayers.length > 0) {
+    return config.toneLayers.slice(0, 4).map((l, i) => ({
+      id: l.id || `tone-${i}`,
+      hz: Math.max(0.5, Math.min(20000, Number.isFinite(l.hz) ? l.hz : config.carrierHz)),
+      level: Math.max(0, Math.min(1, Number.isFinite(l.level) ? l.level : 1)),
+      enabled: l.enabled !== false,
+      label: l.label,
+    }));
+  }
+  return [
+    {
+      id: 'tone-0',
+      hz: config.carrierHz,
+      level: 1.0,
+      enabled: true,
+    },
+  ];
+}
+
+export function withSingleCarrierTone(prev: SessionConfig, hz: number, label?: string): Partial<SessionConfig> {
+  return {
+    carrierHz: hz,
+    toneLayers: [
+      {
+        id: prev.toneLayers?.[0]?.id || 'tone-0',
+        hz,
+        level: 1.0,
+        enabled: true,
+        label,
+      },
+    ],
+  };
+}
+
 export const DEFAULT_SESSION_CONFIG: SessionConfig = {
   id: 'default-heart-alpha',
   name: '528 Hz Heart Coherence & Harmony',
   durationSec: 1200,
   carrierHz: 528,
+  toneLayers: [{ id: 'tone-0', hz: 528, level: 1.0, enabled: true }],
   voicing: 'harmonic',
   brainwaveState: 'alpha',
   dynamicDrift: true,
@@ -362,10 +417,16 @@ export const DEFAULT_SESSION_CONFIG: SessionConfig = {
   masterVolume: 0.82,
   visualMode: 'fractal',
   sacredGeometryForm: 'flower',
+  cymaticMedium: 'water',
+  cymaticGeometry: 'circle',
+  cymaticMusicRipples: true,
+  cymaticScale: 1.0,
+  cymaticAutoScale: false,
   visualSymmetry: 6,
   visualFlowSpeed: 'medium',
   visualPalette: 'sync',
   visualAutoMorph: false,
+  cymaticOverlay: 0,
   baseHue: 184,
   visualPulseDepth: 0.22,
 };

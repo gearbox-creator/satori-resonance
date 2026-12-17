@@ -1,5 +1,6 @@
 import {
   SCHUMANN_AUDIBLE_CARRIER_HZ,
+  getEffectiveToneLayers,
   type BreathPacerState,
   type BrainwaveStateId,
   type EntrainmentCurve,
@@ -14,6 +15,7 @@ import {
   evaluateEntrainmentHz,
 } from '../data/presets';
 import tracksManifest from '../data/tracks.json';
+import { computeToneLayerNormalization } from './cymatics';
 import {
   type EncodedMp3Result,
   encodeAudioBufferToMp3,
@@ -111,6 +113,8 @@ export interface PlaybackTelemetry {
   streamReadyState: number;
   streamPaused: boolean;
   ambientRms: number;
+  musicRippleSample: number;
+  activeTones: Array<{ hz: number; amp: number }>;
 }
 
 export const MAX_LOCAL_STITCH_TRACKS = 10;
@@ -1482,6 +1486,7 @@ export class ResonantAudioEngine {
   private ctx: AudioContext | null = null;
   private analyser: AnalyserNode | null = null;
   private freqBins: Uint8Array<ArrayBuffer> = new Uint8Array(new ArrayBuffer(128));
+  private timeBins: Uint8Array<ArrayBuffer> = new Uint8Array(new ArrayBuffer(256));
   private ambientAnalyser: AnalyserNode | null = null;
   private errorHandler: ((msg: string) => void) | null = null;
   private startSeq = 0;
@@ -1506,7 +1511,14 @@ export class ResonantAudioEngine {
   private isoLfo: OscillatorNode | null = null;
   private leftVoice: VoiceRig | null = null;
   private rightVoice: VoiceRig | null = null;
-  private centerVoice: VoiceRig | null = null;
+  private toneLayerVoices: Array<{
+    id: string;
+    hz: number;
+    level: number;
+    gain: GainNode;
+    voice: VoiceRig;
+    overtoneTap?: GainNode;
+  }> = [];
   private activeAmbientHandle: AmbientSceneHandle | null = null;
   private secondaryHandles = new Map<
     string,
@@ -2220,7 +2232,7 @@ export class ResonantAudioEngine {
       }
     };
 
-    for (const rig of [this.leftVoice, this.rightVoice, this.centerVoice]) {
+    for (const rig of [this.leftVoice, this.rightVoice]) {
       if (rig) {
         rig.oscillators.forEach(stopSafe);
         try {
@@ -2230,6 +2242,17 @@ export class ResonantAudioEngine {
         }
       }
     }
+    for (const entry of this.toneLayerVoices) {
+      entry.voice.oscillators.forEach(stopSafe);
+      try {
+        entry.voice.outputGain.disconnect();
+        entry.gain.disconnect();
+        entry.overtoneTap?.disconnect();
+      } catch {
+        // ignore
+      }
+    }
+    this.toneLayerVoices = [];
     this.activeAmbientHandle?.stop();
     for (const entry of this.secondaryHandles.values()) {
       entry.handle.stop();
@@ -2245,7 +2268,6 @@ export class ResonantAudioEngine {
 
     this.leftVoice = null;
     this.rightVoice = null;
-    this.centerVoice = null;
     this.activeAmbientHandle = null;
     this.ambientInputNode = null;
     this.orbitInputNode = null;
@@ -2264,6 +2286,143 @@ export class ResonantAudioEngine {
     this.ambientGain = null;
     this.groundingActive = false;
     this.lastBreathPhaseIdx = -1;
+  }
+
+  private glideVoiceFrequency(voice: VoiceRig, baseHz: number, now: number, glideSec = 0.045): void {
+    const safeBase = Math.max(20, Math.min(20000, baseHz < 20 ? SCHUMANN_AUDIBLE_CARRIER_HZ : baseHz));
+    voice.oscillators.forEach((osc, i) => {
+      const target = Math.max(20, Math.min(20000, safeBase * voice.ratios[i] + voice.detuneOffsets[i]));
+      try {
+        const cur = Math.max(20, osc.frequency.value || target);
+        osc.frequency.cancelScheduledValues(now);
+        osc.frequency.setValueAtTime(cur, now);
+        osc.frequency.exponentialRampToValueAtTime(target, now + glideSec);
+      } catch {
+        osc.frequency.setTargetAtTime(target, now, 0.03);
+      }
+    });
+  }
+
+  private syncToneLayersLive(config: SessionConfig, now: number): void {
+    if (!this.ctx || !this.carrierGain || !this.fxBus) return;
+    const ctx = this.ctx;
+    const layers = getEffectiveToneLayers(config);
+    const norm = computeToneLayerNormalization(layers);
+
+    const desiredIds = new Set(layers.map((l) => l.id));
+    const remaining: typeof this.toneLayerVoices = [];
+
+    // Smoothly fade out and retire removed tone layers
+    for (const entry of this.toneLayerVoices) {
+      if (!desiredIds.has(entry.id)) {
+        try {
+          entry.gain.gain.cancelScheduledValues(now);
+          entry.gain.gain.setValueAtTime(Math.max(0.0001, entry.gain.gain.value || 0.0001), now);
+          entry.gain.gain.linearRampToValueAtTime(0.0001, now + 0.14);
+        } catch {
+          // ignore
+        }
+        window.setTimeout(() => {
+          entry.voice.oscillators.forEach((o) => {
+            try {
+              o.stop();
+              o.disconnect();
+            } catch {
+              // ignore
+            }
+          });
+          try {
+            entry.voice.outputGain.disconnect();
+            entry.gain.disconnect();
+            entry.overtoneTap?.disconnect();
+          } catch {
+            // ignore
+          }
+        }, 200);
+      } else {
+        remaining.push(entry);
+      }
+    }
+
+    const nextVoices: typeof this.toneLayerVoices = [];
+    for (let i = 0; i < layers.length; i++) {
+      const layer = layers[i];
+      const audibleHz = layer.hz < 20 ? SCHUMANN_AUDIBLE_CARRIER_HZ : layer.hz;
+      const targetGain = Math.max(0.0001, norm.effectiveLevels[i] ?? 0);
+      const existing = remaining.find((e) => e.id === layer.id);
+
+      if (existing) {
+        existing.hz = audibleHz;
+        existing.level = layer.level;
+        this.glideVoiceFrequency(existing.voice, audibleHz, now, 0.05);
+        existing.gain.gain.setTargetAtTime(targetGain, now, 0.05);
+        nextVoices.push(existing);
+      } else {
+        const layerGain = ctx.createGain();
+        layerGain.gain.setValueAtTime(0.0001, now);
+        layerGain.gain.linearRampToValueAtTime(targetGain, now + 0.18);
+        layerGain.connect(this.carrierGain);
+
+        // Subtle stereo spread across multi-tone chords (0 for single tone, subtle ±0.22 for stacked chords)
+        const pan = layers.length <= 1 ? 0 : (i / Math.max(1, layers.length - 1) - 0.5) * 0.44;
+        const voice = buildResonantVoice(ctx, audibleHz, config.voicing, layerGain, now, pan, this.fxBus.wetSend);
+
+        let overtoneTap: GainNode | undefined;
+        if (this.orbitInputNode) {
+          overtoneTap = ctx.createGain();
+          overtoneTap.gain.setValueAtTime(0.14 / Math.sqrt(Math.max(1, norm.activeCount)), now);
+          layerGain.connect(overtoneTap);
+          overtoneTap.connect(this.orbitInputNode);
+        }
+
+        nextVoices.push({
+          id: layer.id,
+          hz: audibleHz,
+          level: layer.level,
+          gain: layerGain,
+          voice,
+          overtoneTap,
+        });
+      }
+    }
+
+    this.toneLayerVoices = nextVoices;
+  }
+
+  /**
+   * Click-free real-time frequency glide for the tactile Frequency Wheel (exponentialRampToValueAtTime).
+   */
+  public glideToneLayerHz(layerIndex: number, rawHz: number): void {
+    const safeHz = Math.max(20, Math.min(20000, rawHz < 20 ? SCHUMANN_AUDIBLE_CARRIER_HZ : rawHz));
+    if (this.activeConfig) {
+      const layers = getEffectiveToneLayers(this.activeConfig);
+      if (layers[layerIndex]) {
+        layers[layerIndex] = { ...layers[layerIndex], hz: safeHz };
+        this.activeConfig.toneLayers = layers;
+        if (layerIndex === 0) {
+          this.activeConfig.carrierHz = safeHz;
+        }
+      }
+    }
+    if (!this.isPlaying || !this.ctx) return;
+    const now = this.ctx.currentTime;
+    const entry = this.toneLayerVoices[layerIndex];
+    if (entry) {
+      entry.hz = safeHz;
+      this.glideVoiceFrequency(entry.voice, safeHz, now, 0.045);
+    }
+    if (layerIndex === 0 && this.activeConfig) {
+      if (this.activeConfig.entrainmentMode === 'isochronic' && this.leftVoice) {
+        this.glideVoiceFrequency(this.leftVoice, safeHz, now, 0.045);
+      } else if (
+        this.activeConfig.entrainmentMode === 'binaural' ||
+        this.activeConfig.entrainmentMode === 'monaural'
+      ) {
+        const half = this.currentModHz * 0.5;
+        if (this.leftVoice) this.glideVoiceFrequency(this.leftVoice, Math.max(25, safeHz - half), now, 0.045);
+        if (this.rightVoice) this.glideVoiceFrequency(this.rightVoice, safeHz + half, now, 0.045);
+      }
+    }
   }
 
   private getOrbitAngularVelocity(speed: SpatialOrbitSpeed): number {
@@ -2383,6 +2542,7 @@ export class ResonantAudioEngine {
     analyser.smoothingTimeConstant = 0.82;
     this.analyser = analyser;
     this.freqBins = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
+    this.timeBins = new Uint8Array(new ArrayBuffer(analyser.fftSize));
 
     masterGain.connect(limiter);
     limiter.connect(analyser);
@@ -2413,22 +2573,19 @@ export class ResonantAudioEngine {
     this.ambientGain = ambientGain;
     this.ambientAnalyser = ambientAnalyser;
 
-    const audibleCarrierHz = config.carrierHz < 20 ? SCHUMANN_AUDIBLE_CARRIER_HZ : config.carrierHz;
-    if (config.entrainmentMode === 'off') {
-      this.centerVoice = buildResonantVoice(ctx, audibleCarrierHz, config.voicing, carrierGain, now, 0, fxBus.wetSend);
-    } else if (config.entrainmentMode === 'binaural') {
-      this.centerVoice = buildResonantVoice(ctx, audibleCarrierHz, config.voicing, carrierGain, now, 0, fxBus.wetSend);
+    const effectiveTones = getEffectiveToneLayers(config);
+    const primaryToneHz = effectiveTones[0]?.hz ?? config.carrierHz;
+    const audibleCarrierHz = primaryToneHz < 20 ? SCHUMANN_AUDIBLE_CARRIER_HZ : primaryToneHz;
+
+    if (config.entrainmentMode === 'binaural') {
       const half = this.currentModHz * 0.5;
       this.leftVoice = buildResonantVoice(ctx, Math.max(30, audibleCarrierHz - half), 'pure', entrainmentGain, now, -1);
       this.rightVoice = buildResonantVoice(ctx, audibleCarrierHz + half, 'pure', entrainmentGain, now, 1);
     } else if (config.entrainmentMode === 'monaural') {
-      this.centerVoice = buildResonantVoice(ctx, audibleCarrierHz, config.voicing, carrierGain, now, 0, fxBus.wetSend);
       const half = this.currentModHz * 0.5;
       this.leftVoice = buildResonantVoice(ctx, Math.max(30, audibleCarrierHz - half), 'pure', entrainmentGain, now, 0);
       this.rightVoice = buildResonantVoice(ctx, audibleCarrierHz + half, 'pure', entrainmentGain, now, 0);
     } else if (config.entrainmentMode === 'isochronic') {
-      this.centerVoice = buildResonantVoice(ctx, audibleCarrierHz, config.voicing, carrierGain, now, 0, fxBus.wetSend);
-
       const isoCarrierGain = ctx.createGain();
       isoCarrierGain.gain.setValueAtTime(0.56, now);
       isoCarrierGain.connect(entrainmentGain);
@@ -2516,14 +2673,6 @@ export class ResonantAudioEngine {
       orbitWetGain.connect(ambientInputNode);
     }
 
-    // Also route a subtle harmonic overtone tap from the carrier into the 3D Spatial Orbit bus
-    if (this.centerVoice) {
-      const overtoneTap = ctx.createGain();
-      overtoneTap.gain.setValueAtTime(0.18, now);
-      this.centerVoice.outputGain.connect(overtoneTap);
-      overtoneTap.connect(orbitInputNode);
-    }
-
     this.ambientInputNode = ambientInputNode;
     this.orbitInputNode = orbitInputNode;
     this.orbitDryGain = orbitDryGain;
@@ -2534,6 +2683,9 @@ export class ResonantAudioEngine {
     this.ambientModLfo = modLfo;
     this.ambientModLfoAmp = modLfoAmp;
     this.ambientModFilterAmp = modFilterAmp;
+
+    // Mount 1..4 equal-power normalized carrier tone layers (with subtle 3D orbit tap)
+    this.syncToneLayersLive(config, now);
 
     this.activeAmbientHandle = await this.mountAmbientSource(
       ctx,
@@ -2710,24 +2862,13 @@ export class ResonantAudioEngine {
     }
     this.ambientGain?.gain.setTargetAtTime(next.ambientVolume * 0.8, now, 0.06);
 
-    const audibleCarrierHz = next.carrierHz < 20 ? SCHUMANN_AUDIBLE_CARRIER_HZ : next.carrierHz;
-    if (this.centerVoice) {
-      this.centerVoice.oscillators.forEach((osc, i) => {
-        const f = Math.max(
-          20,
-          audibleCarrierHz * this.centerVoice!.ratios[i] + this.centerVoice!.detuneOffsets[i]
-        );
-        osc.frequency.setTargetAtTime(f, now, 0.08);
-      });
-    }
+    const nextLayers = getEffectiveToneLayers(next);
+    const primaryHz = nextLayers[0]?.hz ?? next.carrierHz;
+    const audibleCarrierHz = primaryHz < 20 ? SCHUMANN_AUDIBLE_CARRIER_HZ : primaryHz;
+    this.syncToneLayersLive(next, now);
+
     if (next.entrainmentMode === 'isochronic' && this.leftVoice) {
-      this.leftVoice.oscillators.forEach((osc, i) => {
-        const f = Math.max(
-          20,
-          audibleCarrierHz * this.leftVoice!.ratios[i] + this.leftVoice!.detuneOffsets[i]
-        );
-        osc.frequency.setTargetAtTime(f, now, 0.08);
-      });
+      this.glideVoiceFrequency(this.leftVoice, audibleCarrierHz, now, 0.05);
     }
 
     if (this.ambientFilter && this.ambientModLfoAmp && this.ambientModFilterAmp) {
@@ -2812,6 +2953,7 @@ export class ResonantAudioEngine {
     let bassEnergy = 0;
     let midEnergy = 0;
     let trebleEnergy = 0;
+    let musicRippleSample = 0;
 
     if (this.isPlaying && this.analyser) {
       this.analyser.getByteFrequencyData(this.freqBins);
@@ -2828,6 +2970,21 @@ export class ResonantAudioEngine {
       bassEnergy = bass / 12;
       midEnergy = mid / 36;
       trebleEnergy = treble / Math.max(1, len - 48);
+
+      // Extract real low/mid-band time-domain ripple displacement from ambient bus (or master fallback)
+      const rippleSource = this.ambientAnalyser ?? this.analyser;
+      if (this.timeBins.length !== rippleSource.fftSize) {
+        this.timeBins = new Uint8Array(new ArrayBuffer(rippleSource.fftSize));
+      }
+      rippleSource.getByteTimeDomainData(this.timeBins);
+      // Average first 16 samples as a natural low-pass filter for smooth physical water/sand drive
+      let waveAcc = 0;
+      const tapCount = Math.min(16, this.timeBins.length);
+      for (let k = 0; k < tapCount; k++) {
+        waveAcc += (this.timeBins[k] - 128) / 128;
+      }
+      const lpWave = tapCount > 0 ? waveAcc / tapCount : 0;
+      musicRippleSample = Math.max(-1, Math.min(1, lpWave * 2.4 + (bassEnergy * 0.65 + midEnergy * 0.35) * Math.sin(now * 14.0)));
     }
 
     const gElapsed =
@@ -2838,6 +2995,20 @@ export class ResonantAudioEngine {
     const breath = evaluateBreathPacer(cfg.breathPacer, this.isPlaying ? elapsedSec : now);
 
     const streamDiag = this.getStreamingDiagnostics();
+    const layers = getEffectiveToneLayers(cfg);
+    const norm = computeToneLayerNormalization(layers);
+    const activeTones = layers
+      .map((l, idx) => ({
+        hz:
+          this.isPlaying && this.toneLayerVoices[idx]
+            ? this.toneLayerVoices[idx].hz
+            : l.hz < 20
+              ? SCHUMANN_AUDIBLE_CARRIER_HZ
+              : l.hz,
+        amp: norm.effectiveLevels[idx] ?? 0,
+      }))
+      .filter((t) => t.amp > 0.001)
+      .slice(0, 4);
 
     return {
       isPlaying: this.isPlaying,
@@ -2865,6 +3036,11 @@ export class ResonantAudioEngine {
       streamReadyState: streamDiag.readyState,
       streamPaused: streamDiag.paused,
       ambientRms: streamDiag.ambientRms,
+      musicRippleSample,
+      activeTones:
+        activeTones.length > 0
+          ? activeTones
+          : [{ hz: cfg.carrierHz < 20 ? SCHUMANN_AUDIBLE_CARRIER_HZ : cfg.carrierHz, amp: 1.0 }],
     };
   }
 
@@ -2921,8 +3097,20 @@ export class ResonantAudioEngine {
     ambientGain.gain.setValueAtTime(config.ambientVolume * 0.8, 0);
     ambientGain.connect(fxBus.dryInput);
 
-    const audibleCarrierHz = config.carrierHz < 20 ? SCHUMANN_AUDIBLE_CARRIER_HZ : config.carrierHz;
-    buildResonantVoice(offline, audibleCarrierHz, config.voicing, carrierGain, 0, 0, fxBus.wetSend);
+    const offlineTones = getEffectiveToneLayers(config);
+    const offlineNorm = computeToneLayerNormalization(offlineTones);
+    const primaryOfflineHz = offlineTones[0]?.hz ?? config.carrierHz;
+    const audibleCarrierHz = primaryOfflineHz < 20 ? SCHUMANN_AUDIBLE_CARRIER_HZ : primaryOfflineHz;
+    offlineTones.forEach((layer, idx) => {
+      const eff = offlineNorm.effectiveLevels[idx] ?? 0;
+      if (eff <= 0.001) return;
+      const layerGain = offline.createGain();
+      layerGain.gain.setValueAtTime(eff, 0);
+      layerGain.connect(carrierGain);
+      const pan = offlineTones.length <= 1 ? 0 : (idx / Math.max(1, offlineTones.length - 1) - 0.5) * 0.44;
+      const hz = layer.hz < 20 ? SCHUMANN_AUDIBLE_CARRIER_HZ : layer.hz;
+      buildResonantVoice(offline, hz, config.voicing, layerGain, 0, pan, fxBus.wetSend);
+    });
 
     const scheduleCurve = (
       curve: EntrainmentCurve,

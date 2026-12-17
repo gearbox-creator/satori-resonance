@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   BarChart3,
@@ -55,6 +55,7 @@ import {
 
 interface LaxmanStudioTabProps {
   config: SessionConfig;
+  importSyncNonce?: number;
   localClips: LocalTrackClip[];
   localTrack: LoadedLocalTrack | null;
   stitchCrossfadeSec: number;
@@ -83,6 +84,7 @@ function triggerBinaryDownload(bytes: Uint8Array | Blob, filename: string, mime 
 
 const LaxmanStudioTab: React.FC<LaxmanStudioTabProps> = ({
   config,
+  importSyncNonce = 0,
   localClips,
   localTrack,
   stitchCrossfadeSec,
@@ -214,6 +216,14 @@ const LaxmanStudioTab: React.FC<LaxmanStudioTabProps> = ({
       error: null,
     });
   };
+
+  const lastImportNonceRef = useRef(0);
+  useEffect(() => {
+    if (importSyncNonce > 0 && importSyncNonce !== lastImportNonceRef.current) {
+      lastImportNonceRef.current = importSyncNonce;
+      handleSyncFromPlayer();
+    }
+  }, [importSyncNonce]);
 
   const handleImportLaxFile = async (file: File) => {
     try {

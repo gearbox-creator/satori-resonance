@@ -1,12 +1,16 @@
 import {
   DEFAULT_SESSION_CONFIG,
+  getEffectiveToneLayers,
   type BreathPacerMode,
   type BrainwaveStateId,
+  type CymaticGeometry,
+  type CymaticMedium,
   type EntrainmentMode,
   type SacredGeometryForm,
   type SecondaryAtmosphereLayer,
   type SessionConfig,
   type SpatialOrbitSpeed,
+  type ToneLayer,
   type VisualFlowSpeed,
   type VisualPaletteId,
   type VisualShaderMode,
@@ -18,6 +22,7 @@ interface CompactRecipeV1 {
   n: string;
   d: number;
   c: number;
+  tl?: Array<[number, number, boolean]>;
   vo: VoicingMode;
   st: BrainwaveStateId;
   dr: boolean;
@@ -34,10 +39,16 @@ interface CompactRecipeV1 {
   vol: [number, number, number, number];
   vm: VisualShaderMode;
   sg?: SacredGeometryForm;
+  cm?: CymaticMedium;
+  cg?: CymaticGeometry;
+  cr?: boolean;
+  cs?: number;
+  cas?: boolean;
   vs: number;
   vf: VisualFlowSpeed;
   vp: VisualPaletteId;
   va: boolean;
+  co?: number;
   hu: number;
   pd: number;
 }
@@ -65,11 +76,19 @@ function fromBase64Url(b64url: string): string {
  * Note: local-only trackId `'local'` gracefully maps to `'scene-ocean'` so shared links play immediately for recipients.
  */
 export function encodePresetHash(config: SessionConfig): string {
+  const tones = getEffectiveToneLayers(config);
   const payload: CompactRecipeV1 = {
     v: 1,
     n: config.name.slice(0, 60),
     d: Math.round(config.durationSec),
     c: Number(config.carrierHz.toFixed(2)),
+    ...(tones.length > 1 || Math.abs(tones[0].level - 1) > 0.01
+      ? {
+          tl: tones
+            .slice(0, 4)
+            .map((t) => [Number(t.hz.toFixed(2)), Number(t.level.toFixed(2)), t.enabled]),
+        }
+      : {}),
     vo: config.voicing,
     st: config.brainwaveState,
     dr: config.dynamicDrift,
@@ -98,10 +117,16 @@ export function encodePresetHash(config: SessionConfig): string {
     ],
     vm: config.visualMode,
     sg: config.sacredGeometryForm,
+    cm: config.cymaticMedium,
+    cg: config.cymaticGeometry,
+    cr: config.cymaticMusicRipples,
+    cs: Number((config.cymaticScale ?? 1.0).toFixed(2)),
+    ...(config.cymaticAutoScale ? { cas: true } : {}),
     vs: config.visualSymmetry,
     vf: config.visualFlowSpeed,
     vp: config.visualPalette,
     va: config.visualAutoMorph,
+    ...(config.cymaticOverlay > 0.005 ? { co: Number(config.cymaticOverlay.toFixed(2)) } : {}),
     hu: Math.round(config.baseHue),
     pd: Number(config.visualPulseDepth.toFixed(2)),
   };
@@ -130,13 +155,24 @@ export function decodePresetHash(hash: string): SessionConfig | null {
       : [];
 
     const vol = Array.isArray(raw.vol) && raw.vol.length >= 4 ? raw.vol : [0.36, 0.3, 0.62, 0.82];
+    const primaryHz = Math.max(0.5, Math.min(20000, raw.c));
+    const toneLayers: ToneLayer[] =
+      Array.isArray(raw.tl) && raw.tl.length > 0
+        ? raw.tl.slice(0, 4).map((entry, idx) => ({
+            id: `tone-${idx}`,
+            hz: typeof entry[0] === 'number' ? Math.max(0.5, Math.min(20000, entry[0])) : primaryHz,
+            level: typeof entry[1] === 'number' ? Math.max(0, Math.min(1, entry[1])) : 0.8,
+            enabled: Boolean(entry[2]),
+          }))
+        : [{ id: 'tone-0', hz: primaryHz, level: 1.0, enabled: true }];
 
     return {
       ...DEFAULT_SESSION_CONFIG,
       id: `shared-${Date.now()}`,
       name: typeof raw.n === 'string' && raw.n.trim() ? raw.n.trim().slice(0, 60) : DEFAULT_SESSION_CONFIG.name,
       durationSec: typeof raw.d === 'number' ? Math.max(60, Math.min(7200, Math.round(raw.d))) : DEFAULT_SESSION_CONFIG.durationSec,
-      carrierHz: Math.max(0.5, Math.min(20000, raw.c)),
+      carrierHz: toneLayers[0]?.hz ?? primaryHz,
+      toneLayers,
       voicing: raw.vo ?? DEFAULT_SESSION_CONFIG.voicing,
       brainwaveState: raw.st ?? DEFAULT_SESSION_CONFIG.brainwaveState,
       dynamicDrift: typeof raw.dr === 'boolean' ? raw.dr : true,
@@ -163,10 +199,25 @@ export function decodePresetHash(hash: string): SessionConfig | null {
       masterVolume: Math.max(0, Math.min(1, vol[3])),
       visualMode: raw.vm ?? DEFAULT_SESSION_CONFIG.visualMode,
       sacredGeometryForm: raw.sg ?? DEFAULT_SESSION_CONFIG.sacredGeometryForm,
+      cymaticMedium:
+        raw.cm === 'water' ||
+        raw.cm === 'sand' ||
+        raw.cm === 'fractal' ||
+        raw.cm === 'quantum'
+          ? raw.cm
+          : DEFAULT_SESSION_CONFIG.cymaticMedium,
+      cymaticGeometry: raw.cg ?? DEFAULT_SESSION_CONFIG.cymaticGeometry,
+      cymaticMusicRipples: typeof raw.cr === 'boolean' ? raw.cr : DEFAULT_SESSION_CONFIG.cymaticMusicRipples,
+      cymaticScale:
+        typeof raw.cs === 'number'
+          ? Math.max(0.5, Math.min(6.0, raw.cs))
+          : DEFAULT_SESSION_CONFIG.cymaticScale,
+      cymaticAutoScale: Boolean(raw.cas),
       visualSymmetry: typeof raw.vs === 'number' ? Math.max(4, Math.min(12, Math.round(raw.vs))) : 6,
       visualFlowSpeed: raw.vf ?? 'medium',
       visualPalette: raw.vp ?? 'sync',
       visualAutoMorph: Boolean(raw.va),
+      cymaticOverlay: typeof raw.co === 'number' ? Math.max(0, Math.min(1, raw.co)) : 0,
       baseHue: typeof raw.hu === 'number' ? ((Math.round(raw.hu) % 360) + 360) % 360 : 184,
       visualPulseDepth: typeof raw.pd === 'number' ? Math.max(0, Math.min(1, raw.pd)) : 0.22,
     };

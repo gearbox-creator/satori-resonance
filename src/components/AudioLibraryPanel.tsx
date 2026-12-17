@@ -69,7 +69,74 @@ interface AudioLibraryPanelProps {
   onNewEmptyStitch?: () => void;
   playButtonLabel?: string;
   defaultOpen?: boolean;
+  /** Render inner panel directly without its own outer accordion header (used inside AccordionSection). */
+  embedded?: boolean;
 }
+
+export interface SuiteStreamStatus {
+  currentTimeSec: number;
+  durationSec: number;
+  readyState: number;
+  paused: boolean;
+  ambientRms: number;
+}
+
+export const SuiteMovementBar: React.FC<{
+  selectedTrackId: string;
+  activeMovementIndex: number;
+  isPlaying: boolean;
+  streamStatus?: SuiteStreamStatus;
+  onJumpToMovement?: (movementIdx: number) => void;
+}> = ({ selectedTrackId, activeMovementIndex, isPlaying, streamStatus, onJumpToMovement }) => {
+  const activeSuite = PREBUILT_SESSIONS.find((s) => s.id === selectedTrackId) ?? null;
+  if (!activeSuite || !activeSuite.tracks || activeSuite.tracks.length <= 1 || !onJumpToMovement) {
+    return null;
+  }
+
+  return (
+    <div
+      data-stream-ready={streamStatus?.readyState ?? 0}
+      data-stream-paused={String(streamStatus?.paused ?? true)}
+      data-stream-time={(streamStatus?.currentTimeSec ?? 0).toFixed(2)}
+      data-ambient-rms={(streamStatus?.ambientRms ?? 0).toFixed(4)}
+      className="border-t border-slate-800/70 bg-slate-950/80 px-4 py-2.5 pl-5 sm:px-6"
+    >
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="mr-1 inline-flex items-center gap-1 text-[10px] font-semibold tracking-wider text-amber-300/90 uppercase">
+          <Disc3 className={`h-3 w-3 ${isPlaying ? 'animate-spin' : ''}`} style={{ animationDuration: '9s' }} />
+          {activeSuite.title}
+        </span>
+        {activeSuite.tracks.map((tr, idx) => {
+          const isCurrent = idx === activeMovementIndex;
+          const liveTime =
+            isCurrent && streamStatus && streamStatus.durationSec > 0
+              ? `${formatDuration(streamStatus.currentTimeSec)} / ${formatDuration(streamStatus.durationSec)}`
+              : null;
+          return (
+            <button
+              key={`${activeSuite.id}-m-${idx}`}
+              type="button"
+              onClick={() => onJumpToMovement(idx)}
+              className={`inline-flex min-h-[32px] items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition ${
+                isCurrent
+                  ? 'bg-amber-400/20 text-amber-200 ring-1 ring-amber-400/50'
+                  : 'border border-slate-800 bg-slate-900/70 text-slate-400 hover:border-cyan-400/40 hover:text-slate-100'
+              }`}
+              title={`Jump to Movement ${idx + 1}: ${tr.title}${tr.durationSec ? ` (${formatDuration(tr.durationSec)})` : ''}`}
+            >
+              {isCurrent && streamStatus && !streamStatus.paused && streamStatus.ambientRms > 0.0005 && (
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" title="MP3 audio active" />
+              )}
+              <span className="font-mono text-[10px] opacity-75">{idx + 1}.</span>
+              <span>{tr.title}</span>
+              {liveTime && <span className="ml-0.5 font-mono text-[10px] text-cyan-200/90">· {liveTime}</span>}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+};
 
 function formatDuration(sec: number): string {
   const s = Math.max(0, Math.round(sec));
@@ -111,8 +178,9 @@ export const AudioLibraryPanel: React.FC<AudioLibraryPanelProps> = ({
   onNewEmptyStitch,
   playButtonLabel = 'Play Suite',
   defaultOpen = false,
+  embedded = false,
 }) => {
-  const [open, setOpen] = useState(defaultOpen);
+  const [open, setOpen] = useState(defaultOpen || embedded);
   const [activeSubTab, setActiveSubTab] = useState<'prebuilt' | 'scenes' | 'local'>('prebuilt');
   const [matchHzAndVisuals, setMatchHzAndVisuals] = useState(true);
   const [loadingFiles, setLoadingFiles] = useState(false);
@@ -127,8 +195,10 @@ export const AudioLibraryPanel: React.FC<AudioLibraryPanelProps> = ({
   const [offlineProgressText, setOfflineProgressText] = useState<string>('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  const isPanelVisible = embedded || open;
+
   useEffect(() => {
-    if (!open || activeSubTab !== 'prebuilt' || !isOfflineCacheSupported()) return;
+    if (!isPanelVisible || activeSubTab !== 'prebuilt' || !isOfflineCacheSupported()) return;
     let cancelled = false;
     const checkAll = async () => {
       const next: Record<string, boolean> = {};
@@ -144,7 +214,7 @@ export const AudioLibraryPanel: React.FC<AudioLibraryPanelProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [open, activeSubTab]);
+  }, [isPanelVisible, activeSubTab]);
 
   const handleToggleOfflineCache = async (itemId: string, urls: string[]) => {
     if (urls.length === 0 || offlineBusyId) return;
@@ -253,8 +323,6 @@ export const AudioLibraryPanel: React.FC<AudioLibraryPanelProps> = ({
     }
   };
 
-  const activePrebuiltSuite = PREBUILT_SESSIONS.find((s) => s.id === selectedTrackId) ?? null;
-
   const handleChooseSuite = (suite: PrebuiltSessionItem, autoPlay: boolean) => {
     if (onSelectPrebuiltSuite) {
       onSelectPrebuiltSuite(suite, { matchHzAndVisuals, autoPlay });
@@ -264,80 +332,47 @@ export const AudioLibraryPanel: React.FC<AudioLibraryPanelProps> = ({
   };
 
   return (
-    <div className="rounded-xl border border-slate-800/80 bg-slate-950/55 overflow-hidden">
-      <button
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left transition hover:bg-slate-900/50"
-      >
-        <div className="flex min-w-0 items-center gap-2.5">
-          <Music className="h-4 w-4 shrink-0 text-cyan-400" />
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2 text-xs">
-              <span className="font-semibold text-white">Audio Library &amp; 3-Layer Blender</span>
-              <span className="max-w-[340px] truncate rounded-full bg-cyan-500/15 px-2 py-0.5 font-mono text-[11px] text-cyan-200">
-                {activeLabel}
-              </span>
+    <div className={embedded ? 'space-y-4' : 'rounded-xl border border-slate-800/80 bg-slate-950/55 overflow-hidden'}>
+      {!embedded && (
+        <>
+          <button
+            type="button"
+            onClick={() => setOpen((v) => !v)}
+            className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left transition hover:bg-slate-900/50"
+          >
+            <div className="flex min-w-0 items-center gap-2.5">
+              <Music className="h-4 w-4 shrink-0 text-cyan-400" />
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="font-semibold text-white">Audio Library &amp; 3-Layer Blender</span>
+                  <span className="max-w-[340px] truncate rounded-full bg-cyan-500/15 px-2 py-0.5 font-mono text-[11px] text-cyan-200">
+                    {activeLabel}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-400">
+                  {PREBUILT_SESSIONS.length} Curated Album Suites · 8 Dynamic Scenes · Blend up to 3 layers · Local Stitcher
+                </p>
+              </div>
             </div>
-            <p className="text-[11px] text-slate-400">
-              {PREBUILT_SESSIONS.length} Curated Album Suites · 8 Dynamic Scenes · Blend up to 3 layers · Local Stitcher
-            </p>
-          </div>
-        </div>
-        {open ? (
-          <ChevronUp className="h-4 w-4 shrink-0 text-slate-400" />
-        ) : (
-          <ChevronDown className="h-4 w-4 shrink-0 text-slate-400" />
-        )}
-      </button>
+            {open ? (
+              <ChevronUp className="h-4 w-4 shrink-0 text-slate-400" />
+            ) : (
+              <ChevronDown className="h-4 w-4 shrink-0 text-slate-400" />
+            )}
+          </button>
 
-      {/* Compact Movement 1–6 Pill Bar whenever a multi-movement suite is active (even when collapsed!) */}
-      {activePrebuiltSuite && activePrebuiltSuite.tracks && activePrebuiltSuite.tracks.length > 1 && onJumpToMovement && (
-        <div
-          data-stream-ready={streamStatus?.readyState ?? 0}
-          data-stream-paused={String(streamStatus?.paused ?? true)}
-          data-stream-time={(streamStatus?.currentTimeSec ?? 0).toFixed(2)}
-          data-ambient-rms={(streamStatus?.ambientRms ?? 0).toFixed(4)}
-          className="border-t border-slate-800/70 bg-slate-950/80 px-4 py-2"
-        >
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="mr-1 inline-flex items-center gap-1 text-[10px] font-semibold tracking-wider text-amber-300/90 uppercase">
-              <Disc3 className={`h-3 w-3 ${isPlaying ? 'animate-spin' : ''}`} style={{ animationDuration: '9s' }} />
-              {activePrebuiltSuite.title}
-            </span>
-            {activePrebuiltSuite.tracks.map((tr, idx) => {
-              const isCurrent = idx === activeMovementIndex;
-              const liveTime =
-                isCurrent && streamStatus && streamStatus.durationSec > 0
-                  ? `${formatDuration(streamStatus.currentTimeSec)} / ${formatDuration(streamStatus.durationSec)}`
-                  : null;
-              return (
-                <button
-                  key={`${activePrebuiltSuite.id}-m-${idx}`}
-                  type="button"
-                  onClick={() => onJumpToMovement(idx)}
-                  className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition ${
-                    isCurrent
-                      ? 'bg-amber-400/20 text-amber-200 ring-1 ring-amber-400/50'
-                      : 'border border-slate-800 bg-slate-900/70 text-slate-400 hover:border-cyan-400/40 hover:text-slate-100'
-                  }`}
-                  title={`Jump to Movement ${idx + 1}: ${tr.title}${tr.durationSec ? ` (${formatDuration(tr.durationSec)})` : ''}`}
-                >
-                  {isCurrent && streamStatus && !streamStatus.paused && streamStatus.ambientRms > 0.0005 && (
-                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" title="MP3 audio active" />
-                  )}
-                  <span className="font-mono text-[10px] opacity-75">{idx + 1}.</span>
-                  <span>{tr.title}</span>
-                  {liveTime && <span className="ml-0.5 font-mono text-[10px] text-cyan-200/90">· {liveTime}</span>}
-                </button>
-              );
-            })}
-          </div>
-        </div>
+          <SuiteMovementBar
+            selectedTrackId={selectedTrackId}
+            activeMovementIndex={activeMovementIndex}
+            isPlaying={isPlaying}
+            streamStatus={streamStatus}
+            onJumpToMovement={onJumpToMovement}
+          />
+        </>
       )}
 
-      {open && (
-        <div className="space-y-4 border-t border-slate-800/80 p-4">
+      {isPanelVisible && (
+        <div className={embedded ? 'space-y-4' : 'space-y-4 border-t border-slate-800/80 p-4'}>
           {/* Multi-Layer Soundscape Blender Bar (Primary + up to 2 Secondary Atmosphere Layers) */}
           <div className="space-y-2 rounded-xl border border-slate-800/90 bg-slate-900/50 p-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
