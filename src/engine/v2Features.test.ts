@@ -268,15 +268,13 @@ describe('Satori Resonance v2 — Kirchhoff-Love / Chladni Law Lorentzian Modal 
       expect(entry.mode.sign).toBe(domSign);
     }
 
-    // Midpoint between Circle p=13 (459.68 Hz) and p=14 (533.12 Hz) -> 496 Hz
+    // Midpoint between Circle p=13 (7,3 at 459.68 Hz) and p=14 (6,4 at 533.12 Hz) -> 496 Hz
+    // Continuous raised-cosine window smoothly overlaps both adjacent eigenmodes (zero sudden snap!)
     const circMid = computeLorentzianPlateModes('circle', [{ hz: 496, amp: 1.0 }], 1.0);
     expect(circMid.resonanceSharpness).toBeLessThan(0.20);
-    const domM = circMid.topModes[0].mode.p1;
-    for (const entry of circMid.topModes) {
-      if (entry.weight > 0.001) {
-        expect(entry.mode.p1 === 0 || entry.mode.p1 === domM || entry.mode.p1 === domM * 2).toBe(true);
-      }
-    }
+    const activeCircM = circMid.topModes.filter((m) => m.weight > 0.1).map((m) => m.mode.p1);
+    expect(activeCircM).toContain(7);
+    expect(activeCircM).toContain(6);
   });
 
   it('simultaneously excites distinct physical plate modes for multi-tone chords and scales across plateScale', () => {
@@ -489,7 +487,7 @@ describe('Satori Resonance v2.1 — Audio Cursor, Auto Light Journey, Pure Polar
     expect(deltaFade.luminance01).toBeLessThan(deltaHold.luminance01);
   });
 
-  it('defaults all 4 accordion drawers to collapsed on initial launch and locks Pure Polar to pure J_m*cos(m*theta)', () => {
+  it('defaults all 4 accordion drawers to collapsed on initial launch and locks Pure Polar to coupled non-dartboard polar superpositions', () => {
     expect(DEFAULT_DRAWER_STATES).toEqual({
       library: false,
       audioBed: false,
@@ -497,15 +495,22 @@ describe('Satori Resonance v2.1 — Audio Cursor, Auto Light Journey, Pure Polar
       studio: false,
     });
 
-    // Pure Polar at 528 Hz & 639 Hz must lock onto a single pure azimuthal mode (zero J_0 / 2*m blend)
+    // Pure Polar at 528 Hz & 639 Hz must lock onto a coupled two-mode polar superposition (m1,n1)+(m2,n2)
+    // with balanced coupling w2 so nodal contours genuinely curve/interlock (NEVER a straight-line dartboard!)
     const polar528 = computeLorentzianPlateModes('polar', [{ hz: 528, amp: 1.0 }], 1.0);
     expect(polar528.topModes[0].mode.p1).toBeGreaterThan(0);
-    expect(polar528.topModes[0].weight).toBeCloseTo(1.0, 5);
-    expect(polar528.topModes[1].weight).toBe(0);
+    expect(polar528.topModes[0].weight).toBeGreaterThan(0.55);
+    expect(polar528.topModes[1].weight).toBeGreaterThan(0.45);
+    expect(
+      polar528.topModes[0].mode.p1 !== polar528.topModes[1].mode.p1 ||
+        polar528.topModes[0].mode.p2 !== polar528.topModes[1].mode.p2
+    ).toBe(true);
+    const rms528 = Math.hypot(...polar528.topModes.map((m) => m.weight));
+    expect(rms528).toBeCloseTo(1.0, 5);
 
     const polar639 = computeLorentzianPlateModes('polar', [{ hz: 639, amp: 1.0 }], 1.0);
     expect(polar639.topModes[0].mode.p1).not.toBe(polar528.topModes[0].mode.p1);
-    expect(polar639.topModes[0].weight).toBeCloseTo(1.0, 5);
+    expect(polar639.topModes[1].weight).toBeGreaterThan(0.40);
 
     // Pure Polar dynamically maps distinct progressively finer (m, n) modes across scale (1.0x -> 3.0x -> 6.0x)
     const polar528_1x = computeLorentzianPlateModes('polar', [{ hz: 528, amp: 1.0 }], 1.0);
@@ -524,6 +529,42 @@ describe('Satori Resonance v2.1 — Audio Cursor, Auto Light Journey, Pure Polar
       (hz) => computeLorentzianPlateModes('polar', [{ hz, amp: 1.0 }], 1.0).topModes[0].mode.id
     );
     expect(new Set(polarFreqIds).size).toBe(5);
+
+    // Continuous Auto-Scale sweep across Pure Polar & Circle must have zero discrete snap across scale boundaries
+    for (const geom of ['polar', 'circle'] as const) {
+      const sweepMorpher = new ChladniModeMorpher(CHLADNI_MORPH_DURATION_SEC);
+      let prevSnapModes: Float32Array | null = null;
+      for (let step = 0; step <= 800; step++) {
+        const scale = 0.85 + (step / 800) * (4.2 - 0.85);
+        const modal = computeLorentzianPlateModes(geom, [{ hz: 528, amp: 1.0 }], scale);
+        const snap = sweepMorpher.update(modal, 0.016);
+        expect(snap.isMorphing).toBe(false);
+        if (prevSnapModes) {
+          // Compare matched (p1, p2, sign) weight continuity across every fine scale step
+          const wA = new Map<string, number>();
+          const wB = new Map<string, number>();
+          for (let i = 0; i < 4; i++) {
+            const off = i * 4;
+            if (prevSnapModes[off + 3] > 0.002) {
+              const k = `${prevSnapModes[off]}:${prevSnapModes[off + 1]}:${prevSnapModes[off + 2]}`;
+              wA.set(k, (wA.get(k) ?? 0) + prevSnapModes[off + 3]);
+            }
+            if (snap.nextModes[off + 3] > 0.002) {
+              const k = `${snap.nextModes[off]}:${snap.nextModes[off + 1]}:${snap.nextModes[off + 2]}`;
+              wB.set(k, (wB.get(k) ?? 0) + snap.nextModes[off + 3]);
+            }
+          }
+          const keys = new Set([...wA.keys(), ...wB.keys()]);
+          let l2 = 0;
+          for (const k of keys) {
+            const d = (wA.get(k) ?? 0) - (wB.get(k) ?? 0);
+            l2 += d * d;
+          }
+          expect(Math.sqrt(l2)).toBeLessThan(0.10);
+        }
+        prevSnapModes = new Float32Array(snap.nextModes);
+      }
+    }
   });
 
   it('smoothly crossfades Chladni eigenmodes over ~1.45s with bell-curve sin(PI*morphT) agitation and zero 1-frame snap', () => {

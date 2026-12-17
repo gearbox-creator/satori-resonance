@@ -414,17 +414,20 @@ float evalChladniModeSet(
     if (w <= 0.002) continue;
 
     if (geom == 2) {
-      // Pure Polar: exact free-edge Bessel standing wave J_m(k_mn * r) * cos(m * theta)
-      // kRad = (n + 0.50*m + 0.25)*PI places EXACTLY n concentric radial rings cleanly inside r in (0, 1)
-      // with zero -0.08*m ring cancellation so increasing scale/Hz visibly adds rings & spokes!
+      // Pure Polar: coupled two-mode Bessel standing wave superposition
+      // Z(r, theta) = w1 * J_m1(k1 * r) * cos(m1 * theta) + w2 * J_m2(k2 * r) * cos(m2 * theta)
+      // kRad = (n + 0.50*m + 0.25)*PI satisfies free-edge dJ/dr = 0 at r = 1 across every mode;
+      // harmonically paired (m1, n1) + (m2, n2) curves & pinches contours into etched petals and cellular rings.
       float m = mode.x;
       float n = mode.y;
       float kRad = (n + 0.50 * m + 0.25) * PI;
       float x = kRad * rNorm;
-      float polarEnv = pow(clamp(rNorm * (1.25 + 0.35 * n), 0.0, 1.0), 1.15);
+      float polarEnv = (m < 0.5)
+        ? 1.0
+        : pow(clamp(rNorm * (1.25 + 0.35 * n), 0.0, 1.0), 1.15);
       float phase = x - m * 1.5707963 - 0.7853982;
       float jPolar = polarEnv * cos(phase) / sqrt(1.0 + 0.22 * x);
-      psi += w * jPolar * cos(m * (ang + spin));
+      psi += w * mode.z * jPolar * cos(m * (ang + spin));
     } else if (geom == 0) {
       // Exact seamless integer-m circular Chladni-Bessel eigenmode J_m(k_mn * r) * cos(m * theta)
       float m = mode.x;

@@ -249,6 +249,10 @@ export interface ChladniPlateMode {
   harmonic2Amp: number;
   /** Geometric coupling archetype for visual diversity across the frequency spectrum. */
   archetype: ChladniArchetype;
+  /** Optional coupled second polar harmonic (m2, n2, w2) for non-dartboard curved Pure Polar modes. */
+  pairM2?: number;
+  pairN2?: number;
+  pairW2?: number;
 }
 
 const RAW_SQUARE_MODES: ReadonlyArray<[number, number, 1 | -1]> = [
@@ -370,58 +374,61 @@ export const CIRCLE_PLATE_MODES: readonly ChladniPlateMode[] = RAW_CIRCLE_MODES.
   })
 );
 
-// Pure Polar Bessel mode table: strictly progressive (m = spokes/2, n = concentric rings) obeying
-// exact Chladni's circular-plate Law f_mn = CHLADNI_CIRCLE_C * (m + 2*n)^2 with beta = 0, h2 = 0
-// so sweeping frequency or scale (0.5x–6.0x / Auto Scale) visibly adds crisp radial rings & spokes.
-const RAW_POLAR_MODES: ReadonlyArray<[number, number]> = [
-  [2,  2], // p= 6 ->   97.92 Hz
-  [3,  2], // p= 7 ->  133.28 Hz (136.1 Hz OM)
-  [4,  2], // p= 8 ->  174.08 Hz (174 Hz)
-  [3,  3], // p= 9 ->  220.32 Hz
-  [4,  3], // p=10 ->  272.00 Hz (285 Hz)
-  [5,  3], // p=11 ->  329.12 Hz (528 Hz @ 0.5x)
-  [6,  3], // p=12 ->  391.68 Hz (396 Hz)
-  [5,  4], // p=13 ->  459.68 Hz (432 Hz)
-  [6,  4], // p=14 ->  533.12 Hz (528 Hz @ 1.0x)
-  [7,  4], // p=15 ->  612.00 Hz (639 Hz @ 1.0x)
-  [8,  4], // p=16 ->  696.32 Hz
-  [7,  5], // p=17 ->  786.08 Hz (741 Hz)
-  [8,  5], // p=18 ->  881.28 Hz (852 Hz / 528 Hz @ 2.0x)
-  [9,  5], // p=19 ->  981.92 Hz (963 Hz @ 1.0x)
-  [10, 5], // p=20 -> 1088.00 Hz
-  [9,  6], // p=21 -> 1199.52 Hz (528 Hz @ 3.0x)
-  [10, 6], // p=22 -> 1316.48 Hz
-  [11, 6], // p=23 -> 1438.88 Hz
-  [12, 6], // p=24 -> 1566.72 Hz (432 Hz @ 6.0x)
-  [11, 7], // p=25 -> 1700.00 Hz
-  [12, 7], // p=26 -> 1838.72 Hz
-  [13, 7], // p=27 -> 1982.88 Hz (528 Hz @ 6.0x)
-  [14, 7], // p=28 -> 2132.48 Hz
-  [13, 8], // p=29 -> 2287.52 Hz (639 Hz @ 6.0x)
-  [14, 8], // p=30 -> 2448.00 Hz
-  [15, 8], // p=31 -> 2613.92 Hz (741 Hz @ 6.0x)
-  [16, 8], // p=32 -> 2785.28 Hz
-  [16, 9], // p=34 -> 3144.32 Hz (852 Hz @ 6.0x)
-  [18, 9], // p=36 -> 3525.12 Hz (963 Hz @ 6.0x)
-  [18,10], // p=38 -> 3927.68 Hz
-  [20,10], // p=40 -> 4352.00 Hz
-  [20,11], // p=42 -> 4798.08 Hz
-  [23,11], // p=45 -> 5508.00 Hz
-  [24,12], // p=48 -> 6266.88 Hz
+// Coupled Two-Mode Pure Polar Bessel mode table:
+// Every entry pairs primary (m1, n1) with a harmonically related partner (m2, n2) at balanced
+// coupling w2 in [0.60, 0.80] so Z(r,θ) = w1*J_m1(k1*r)cos(m1*θ) + w2*J_m2(k2*r)cos(m2*θ)
+// genuinely curves, pinches, and interlocks into etched petals, beaded chains & cellular rings
+// (NEVER collapsing into a plain straight-line dartboard!).
+// [m1, n1, m2, n2, w2]
+const RAW_POLAR_MODES: ReadonlyArray<[number, number, number, number, number]> = [
+  [4,  1,  2,  3, 0.70], // p= 6 ->   97.92 Hz
+  [3,  2,  6,  1, 0.68], // p= 7 ->  133.28 Hz (136.1 Hz OM)
+  [4,  2,  8,  3, 0.72], // p= 8 ->  174.08 Hz (174 Hz Grounding)
+  [5,  2, 10,  1, 0.66], // p= 9 ->  220.32 Hz
+  [6,  2,  3,  4, 0.74], // p=10 ->  272.00 Hz (285 Hz Restoration)
+  [5,  3, 10,  2, 0.70], // p=11 ->  329.12 Hz (528 Hz @ 0.5x)
+  [6,  3, 12,  2, 0.72], // p=12 ->  391.68 Hz (396 Hz Release)
+  [7,  3, 14,  2, 0.68], // p=13 ->  459.68 Hz (432 Hz Alignment)
+  [6,  4, 12,  2, 0.76], // p=14 ->  533.12 Hz (528 Hz Heart Coherence — curved honeycomb chains)
+  [7,  4, 14,  2, 0.70], // p=15 ->  612.00 Hz (639 Hz Compassion — 7/14-fold floral star arches)
+  [8,  4,  4,  6, 0.68], // p=16 ->  696.32 Hz
+  [7,  5, 14,  3, 0.72], // p=17 ->  786.08 Hz (741 Hz Mental Clarity)
+  [8,  5, 16,  3, 0.74], // p=18 ->  881.28 Hz (852 Hz Inner Vision / 528 Hz @ 2.0x)
+  [9,  5, 18,  3, 0.78], // p=19 ->  981.92 Hz (963 Hz Gamma Crystalline Disc)
+  [10, 5, 20,  3, 0.76], // p=20 -> 1088.00 Hz
+  [9,  6, 18,  4, 0.72], // p=21 -> 1199.52 Hz (528 Hz @ 3.0x)
+  [10, 6,  5,  8, 0.70], // p=22 -> 1316.48 Hz
+  [12, 6,  6,  9, 0.74], // p=24 -> 1566.72 Hz (432 Hz @ 6.0x)
+  [12, 7, 24,  4, 0.72], // p=26 -> 1838.72 Hz
+  [14, 7,  7, 10, 0.76], // p=28 -> 2132.48 Hz (528 Hz @ 6.0x)
+  [14, 8,  7, 11, 0.70], // p=30 -> 2448.00 Hz (639 Hz @ 6.0x)
+  [16, 8,  8, 12, 0.74], // p=32 -> 2785.28 Hz (741 Hz @ 6.0x)
+  [16, 9,  8, 13, 0.72], // p=34 -> 3144.32 Hz (852 Hz @ 6.0x)
+  [18, 9,  9, 13, 0.76], // p=36 -> 3525.12 Hz (963 Hz @ 6.0x)
+  [18,10,  9, 14, 0.72], // p=38 -> 3927.68 Hz
+  [20,10, 10, 14, 0.74], // p=40 -> 4352.00 Hz
+  [20,11, 10, 15, 0.70], // p=42 -> 4798.08 Hz
+  [22,11, 11, 16, 0.74], // p=44 -> 5265.92 Hz
+  [24,12, 12, 16, 0.76], // p=48 -> 6266.88 Hz
 ];
 
-export const POLAR_PLATE_MODES: readonly ChladniPlateMode[] = RAW_POLAR_MODES.map(([m, n]) => ({
-  id: `polar-${m}-${n}`,
-  geometry: 'circle',
-  p1: m,
-  p2: n,
-  sign: 1,
-  eigenHz: Number((CHLADNI_CIRCLE_C * Math.pow(m + 2 * n, 2)).toFixed(4)),
-  coupling: 1.0,
-  radialBeta: 0,
-  harmonic2Amp: 0,
-  archetype: 'star-web',
-}));
+export const POLAR_PLATE_MODES: readonly ChladniPlateMode[] = RAW_POLAR_MODES.map(
+  ([m1, n1, m2, n2, w2]) => ({
+    id: `polar-${m1}-${n1}`,
+    geometry: 'circle',
+    p1: m1,
+    p2: n1,
+    sign: 1,
+    eigenHz: Number((CHLADNI_CIRCLE_C * Math.pow(m1 + 2 * n1, 2)).toFixed(4)),
+    coupling: 1.0,
+    radialBeta: 0,
+    harmonic2Amp: w2,
+    archetype: 'cellular',
+    pairM2: m2,
+    pairN2: n2,
+    pairW2: w2,
+  })
+);
 
 export interface ExcitedChladniMode {
   mode: ChladniPlateMode;
@@ -549,23 +556,41 @@ export function computeLorentzianPlateModes(
     weightedSharpness += amp * safeDomLor;
     const domRaw = amp * safeDomLor;
     if (domRaw > maxRawPeak) maxRawPeak = domRaw;
-
-    // Forced-vibration steady-state floor + high-Q Lorentzian peak ensures every tone in a
-    // multi-tone chord (e.g. 528 + 963 Hz) visibly excites its locked plate eigenmode simultaneously.
     const lockedDrive = amp * (0.30 + 0.70 * safeDomLor);
-    addContribution(domMode, domRaw, lockedDrive);
 
-    if (!isSquare) {
-      const m0 = domMode.p1;
-      const n0 = domMode.p2;
-      // Pure Polar locks onto 100% pure J_m(k*r) * cos(m*theta) radiating rings-and-spokes (beta = 0, h2 = 0)
-      const beta = isPurePolar ? 0 : domMode.radialBeta;
-      const h2Amp = isPurePolar ? 0 : domMode.harmonic2Amp;
+    const emitPolarCoupledPair = (mode: ChladniPlateMode, baseRaw: number, baseWeight: number) => {
+      if (baseWeight <= 0.001) return;
+      addContribution(mode, baseRaw, baseWeight);
+      const m2 = mode.pairM2 ?? mode.p1 * 2;
+      const n2 = mode.pairN2 ?? Math.max(1, mode.p2 - 1);
+      const w2 = mode.pairW2 ?? 0.72;
+      const partner: ChladniPlateMode = {
+        id: `polar-pair-${m2}-${n2}`,
+        geometry: 'circle',
+        p1: m2,
+        p2: n2,
+        sign: 1,
+        eigenHz: Number((CHLADNI_CIRCLE_C * Math.pow(m2 + 2 * n2, 2)).toFixed(4)),
+        coupling: w2,
+        radialBeta: 0,
+        harmonic2Amp: 0,
+        archetype: 'cellular',
+      };
+      addContribution(partner, baseRaw * w2, baseWeight * w2);
+    };
 
-      // 2a. Pair (m0, n0) with its mode-specific axisymmetric radial companion beta * J_0(k_0 * r):
-      //     - Star-Web (beta 0.00–0.08): crisp radiating spoke-and-ring Chladni plate
-      //     - Cellular (beta 0.18–0.28): arched nodal lattices
-      //     - Lotus    (beta 0.34–0.42): sacred curved flower-petal rosettes
+    const emitCircleArchetype = (
+      mode: ChladniPlateMode,
+      baseRaw: number,
+      baseWeight: number,
+      h2Scale = 1.0
+    ) => {
+      if (baseWeight <= 0.001) return;
+      addContribution(mode, baseRaw, baseWeight);
+      const m0 = mode.p1;
+      const n0 = mode.p2;
+      const beta = mode.radialBeta;
+      const h2Amp = mode.harmonic2Amp * h2Scale;
       if (beta > 0.005) {
         const nRad = Math.max(2, Math.round(n0 + m0 * 0.42));
         const matchedRadial: ChladniPlateMode = {
@@ -578,13 +603,10 @@ export function computeLorentzianPlateModes(
           coupling: beta,
           radialBeta: 0,
           harmonic2Amp: 0,
-          archetype: domMode.archetype,
+          archetype: mode.archetype,
         };
-        addContribution(matchedRadial, domRaw * beta, lockedDrive * beta);
+        addContribution(matchedRadial, baseRaw * beta, baseWeight * beta);
       }
-
-      // 2b. For interlocking Cellular/Honeycomb modes, couple the exact 2*m0 harmonic overtone
-      //     (preserves strict D_m0 symmetry while weaving arched honeycomb cells across petals!)
       if (h2Amp > 0.005) {
         const m2 = m0 * 2;
         const n2 = Math.max(1, Math.round(n0 * 0.72));
@@ -598,27 +620,90 @@ export function computeLorentzianPlateModes(
           coupling: h2Amp,
           radialBeta: 0,
           harmonic2Amp: 0,
-          archetype: domMode.archetype,
+          archetype: mode.archetype,
         };
-        addContribution(harm2Mode, domRaw * h2Amp, lockedDrive * h2Amp);
+        addContribution(harm2Mode, baseRaw * h2Amp, baseWeight * h2Amp);
       }
+    };
 
-      // 2c. Allow ONLY harmonically compatible bank modes (m === m0 or m === 2 * m0) to co-resonate
-      //     when genuinely excited near this tone's frequency (strictly preserves D_m0 symmetry!).
-      if (!isPurePolar) {
-        for (let mIdx = 0; mIdx < bank.length; mIdx++) {
-          const cand = bank[mIdx];
-          if (cand.id === domMode.id || cand.p1 === 0) continue;
-          if (cand.p1 !== m0 && cand.p1 !== m0 * 2) continue;
-          const lor = lors[mIdx];
-          if (lor >= Math.max(0.14, safeDomLor * 0.42)) {
-            addContribution(cand, amp * cand.coupling * lor, amp * 0.42 * lor);
+    // Single-tone continuous overlapping bell/raised-cosine weighting across adjacent coupled modes
+    // for Pure Polar & Circle -> C1-continuous zero-snap flow during Auto Scale & manual scale sweeps!
+    if (!isSquare && activeTones.length === 1) {
+      let iLo = 0;
+      let iHi = 0;
+      if (fEff <= bank[0].eigenHz) {
+        iLo = 0;
+        iHi = 0;
+      } else if (fEff >= bank[bank.length - 1].eigenHz) {
+        iLo = bank.length - 1;
+        iHi = bank.length - 1;
+      } else {
+        for (let b = 0; b < bank.length - 1; b++) {
+          if (fEff >= bank[b].eigenHz && fEff <= bank[b + 1].eigenHz) {
+            iLo = b;
+            iHi = b + 1;
+            break;
           }
         }
       }
+
+      const mLo = bank[iLo];
+      const mHi = bank[iHi];
+      const u =
+        iLo === iHi
+          ? 0
+          : Math.max(
+              0,
+              Math.min(
+                1,
+                (Math.log(fEff) - Math.log(mLo.eigenHz)) /
+                  Math.max(1e-6, Math.log(mHi.eigenHz) - Math.log(mLo.eigenHz))
+              )
+            );
+      // Exact C1-continuous raised-cosine overlapping window with crisp resonant lock plateaus:
+      // - u <= 0.22: locked on mLo (h2 fades smoothly 1->0 over [0.00, 0.22] before mHi enters)
+      // - u in (0.22, 0.78): both h2 == 0, so mLo (<=2 modes) + mHi (<=2 modes) <= 4 slots -> ZERO truncation jump!
+      // - u >= 0.78: locked on mHi (h2 fades smoothly 0->1 over [0.78, 1.00] after mLo reaches 0)
+      const smooth01 = (x: number) => {
+        const c = Math.max(0, Math.min(1, x));
+        return c * c * (3 - 2 * c);
+      };
+      const s = smooth01((u - 0.22) / 0.56);
+      const gLo = Math.cos(s * Math.PI * 0.5);
+      const gHi = Math.sin(s * Math.PI * 0.5);
+
+      if (isPurePolar) {
+        emitPolarCoupledPair(mLo, domRaw * gLo, lockedDrive * gLo);
+        if (iHi !== iLo) {
+          emitPolarCoupledPair(mHi, domRaw * gHi, lockedDrive * gHi);
+        }
+      } else {
+        const h2LoFade = iHi === iLo ? 1.0 : 1.0 - smooth01(u / 0.22);
+        const h2HiFade = iHi === iLo ? 1.0 : smooth01((u - 0.78) / 0.22);
+        emitCircleArchetype(mLo, domRaw * gLo, lockedDrive * gLo, h2LoFade);
+        if (iHi !== iLo) {
+          emitCircleArchetype(mHi, domRaw * gHi, lockedDrive * gHi, h2HiFade);
+        }
+      }
+    } else if (isPurePolar) {
+      emitPolarCoupledPair(domMode, domRaw, lockedDrive);
+    } else if (!isSquare) {
+      emitCircleArchetype(domMode, domRaw, lockedDrive);
+      // Allow ONLY harmonically compatible bank modes (m === m0 or m === 2 * m0) to co-resonate
+      const m0 = domMode.p1;
+      for (let mIdx = 0; mIdx < bank.length; mIdx++) {
+        const cand = bank[mIdx];
+        if (cand.id === domMode.id || cand.p1 === 0) continue;
+        if (cand.p1 !== m0 && cand.p1 !== m0 * 2) continue;
+        const lor = lors[mIdx];
+        if (lor >= Math.max(0.14, safeDomLor * 0.42)) {
+          addContribution(cand, amp * cand.coupling * lor, amp * 0.42 * lor);
+        }
+      }
     } else {
-      // 2c. Square Plate: allow ONLY same-parity (sign === domMode.sign) close neighbors to
-      //     co-resonate when within the high-Q overlap zone (preserves exact 8-fold D_4 symmetry!).
+      addContribution(domMode, domRaw, lockedDrive);
+      // Square Plate: allow ONLY same-parity (sign === domMode.sign) close neighbors to
+      // co-resonate when within the high-Q overlap zone (preserves exact 8-fold D_4 symmetry!).
       for (let mIdx = 0; mIdx < bank.length; mIdx++) {
         const cand = bank[mIdx];
         if (cand.id === domMode.id) continue;
@@ -713,11 +798,35 @@ function buildModalSignature(modal: LorentzianPlateResult): string {
   return parts.join('|');
 }
 
+function computeMatchedModeDelta(a: Float32Array, b: Float32Array): number {
+  const weightsA = new Map<string, number>();
+  const weightsB = new Map<string, number>();
+  for (let i = 0; i < 4; i++) {
+    const off = i * 4;
+    if (a[off + 3] > 0.002) {
+      const k = `${a[off]}:${a[off + 1]}:${a[off + 2]}`;
+      weightsA.set(k, (weightsA.get(k) ?? 0) + a[off + 3]);
+    }
+    if (b[off + 3] > 0.002) {
+      const k = `${b[off]}:${b[off + 1]}:${b[off + 2]}`;
+      weightsB.set(k, (weightsB.get(k) ?? 0) + b[off + 3]);
+    }
+  }
+  const allKeys = new Set([...weightsA.keys(), ...weightsB.keys()]);
+  let sumSq = 0;
+  for (const k of allKeys) {
+    const d = (weightsA.get(k) ?? 0) - (weightsB.get(k) ?? 0);
+    sumSq += d * d;
+  }
+  return Math.sqrt(sumSq);
+}
+
 /**
  * Stateful zero-snap eigenmode morpher for Chladni Sand.
- * Keeps both previous (`uPrevModes`) and target (`uNextModes`) standing-wave descriptors and
- * smoothly interpolates over ~1.45s with bell-curve mid-transition acoustic agitation
- * `sin(PI * morphT)`, queueing rapid scale/frequency changes so patterns never pop in 1 frame.
+ * - During continuous Auto Scale / smooth scale sweeps across overlapping windows (matched L2 delta < 0.26),
+ *   passes continuous weights straight through with gentle flow agitation (zero discrete switch or end-snap!).
+ * - On discrete jumps (e.g., clicking a new frequency card or Square mode switch), smoothly crossfades
+ *   `uPrevModes -> uNextModes` over ~1.45s with bell-curve acoustic agitation `sin(PI * morphT)`.
  */
 export class ChladniModeMorpher {
   private prevModes = new Float32Array(16);
@@ -727,6 +836,7 @@ export class ChladniModeMorpher {
   private nextSig = '';
   private initialized = false;
   private morphT = 1.0;
+  private continuousFlowAgitation = 0;
   private durationSec: number;
   private pendingModal: LorentzianPlateResult | null = null;
   private pendingSig = '';
@@ -739,6 +849,7 @@ export class ChladniModeMorpher {
     this.initialized = false;
     this.nextSig = '';
     this.morphT = 1.0;
+    this.continuousFlowAgitation = 0;
     this.pendingModal = null;
     this.pendingSig = '';
   }
@@ -754,6 +865,7 @@ export class ChladniModeMorpher {
       this.nextSharpness = modal.resonanceSharpness;
       this.nextSig = sig;
       this.morphT = 1.0;
+      this.continuousFlowAgitation = 0;
       this.initialized = true;
       return this.snapshot();
     }
@@ -767,15 +879,27 @@ export class ChladniModeMorpher {
       this.nextSharpness = modal.resonanceSharpness;
       this.nextSig = sig;
       this.morphT = 1.0;
+      this.continuousFlowAgitation = 0;
       this.pendingModal = null;
       this.pendingSig = '';
       return this.snapshot();
     }
 
-    if (sig === this.nextSig) {
-      // Same discrete eigenmode set: track subtle weight / sharpness changes continuously
+    // Decay subtle continuous-flow shimmer smoothly
+    this.continuousFlowAgitation *= Math.pow(0.08, safeDt);
+    if (this.continuousFlowAgitation < 0.004) this.continuousFlowAgitation = 0;
+
+    const matchedDelta = computeMatchedModeDelta(this.nextModes, modal.uniformVec4s);
+
+    if (sig === this.nextSig || (this.morphT >= 1.0 && matchedDelta < 0.62)) {
+      // Continuous C1 weight evolution (including zero-weight bracket handoffs during Auto Scale!):
+      // pass straight through without restarting a discrete morph timer -> zero snapping!
+      if (matchedDelta > 0.002) {
+        this.continuousFlowAgitation = Math.min(0.45, Math.max(this.continuousFlowAgitation, matchedDelta * 3.2));
+      }
       this.nextModes.set(modal.uniformVec4s);
       this.nextSharpness = modal.resonanceSharpness;
+      this.nextSig = sig;
       this.pendingModal = null;
       this.pendingSig = '';
       if (this.morphT >= 1.0) {
@@ -783,7 +907,7 @@ export class ChladniModeMorpher {
         this.prevSharpness = this.nextSharpness;
       }
     } else if (this.morphT >= 1.0) {
-      // Idle -> launch fresh 1.45s smooth eigenmode crossfade
+      // Discrete frequency/mode jump -> launch fresh 1.45s smooth eigenmode crossfade
       this.prevModes.set(this.nextModes);
       this.prevSharpness = this.nextSharpness;
       this.nextModes.set(modal.uniformVec4s);
@@ -829,7 +953,7 @@ export class ChladniModeMorpher {
   private snapshot(): ChladniMorphSnapshot {
     const t = Math.max(0, Math.min(1, this.morphT));
     const smoothT = t * t * (3 - 2 * t);
-    const morphAgitation = Math.sin(Math.PI * t);
+    const morphAgitation = Math.max(Math.sin(Math.PI * t), this.continuousFlowAgitation);
     const resonanceSharpness =
       this.prevSharpness + (this.nextSharpness - this.prevSharpness) * smoothT;
     return {

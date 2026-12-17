@@ -163,7 +163,7 @@ export default defineConfig({
     react(),
     tailwindcss(),
     VitePWA({
-      registerType: 'prompt',
+      registerType: 'autoUpdate',
       includeAssets: [
         'favicon.ico',
         'favicon-16x16.png',
@@ -173,7 +173,6 @@ export default defineConfig({
         'icon-512.png',
         'icon-192-maskable.png',
         'icon-512-maskable.png',
-        '_redirects',
       ],
       manifest: {
         id: '/',
@@ -214,10 +213,14 @@ export default defineConfig({
         ],
       },
       workbox: {
+        skipWaiting: true,
+        clientsClaim: true,
+        cleanupOutdatedCaches: true,
         globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2,json}'],
         globIgnores: ['**/icon-source.png'],
         navigateFallback: '/index.html',
         navigateFallbackDenylist: [
+          /^\/assets\//,
           /^\/sw\.js$/,
           /^\/workbox-.*\.js$/,
           /^\/manifest\.webmanifest$/,
