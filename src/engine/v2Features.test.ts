@@ -506,6 +506,24 @@ describe('Satori Resonance v2.1 — Audio Cursor, Auto Light Journey, Pure Polar
     const polar639 = computeLorentzianPlateModes('polar', [{ hz: 639, amp: 1.0 }], 1.0);
     expect(polar639.topModes[0].mode.p1).not.toBe(polar528.topModes[0].mode.p1);
     expect(polar639.topModes[0].weight).toBeCloseTo(1.0, 5);
+
+    // Pure Polar dynamically maps distinct progressively finer (m, n) modes across scale (1.0x -> 3.0x -> 6.0x)
+    const polar528_1x = computeLorentzianPlateModes('polar', [{ hz: 528, amp: 1.0 }], 1.0);
+    const polar528_3x = computeLorentzianPlateModes('polar', [{ hz: 528, amp: 1.0 }], 3.0);
+    const polar528_6x = computeLorentzianPlateModes('polar', [{ hz: 528, amp: 1.0 }], 6.0);
+    expect(polar528_1x.topModes[0].mode.id).not.toBe(polar528_3x.topModes[0].mode.id);
+    expect(polar528_3x.topModes[0].mode.id).not.toBe(polar528_6x.topModes[0].mode.id);
+    // Both spokes (m) and radial rings (n) increase cleanly with scale
+    expect(polar528_1x.topModes[0].mode.p1).toBeLessThan(polar528_3x.topModes[0].mode.p1);
+    expect(polar528_3x.topModes[0].mode.p1).toBeLessThan(polar528_6x.topModes[0].mode.p1);
+    expect(polar528_1x.topModes[0].mode.p2).toBeLessThan(polar528_3x.topModes[0].mode.p2);
+    expect(polar528_3x.topModes[0].mode.p2).toBeLessThan(polar528_6x.topModes[0].mode.p2);
+
+    // Pure Polar also yields 5 distinct fingerprints across 174, 432, 528, 639, and 963 Hz
+    const polarFreqIds = [174, 432, 528, 639, 963].map(
+      (hz) => computeLorentzianPlateModes('polar', [{ hz, amp: 1.0 }], 1.0).topModes[0].mode.id
+    );
+    expect(new Set(polarFreqIds).size).toBe(5);
   });
 
   it('smoothly crossfades Chladni eigenmodes over ~1.45s with bell-curve sin(PI*morphT) agitation and zero 1-frame snap', () => {

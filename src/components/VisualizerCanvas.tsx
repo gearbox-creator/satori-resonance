@@ -769,44 +769,19 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
               {VISUAL_MODES.map((m) => {
                 const active = config.visualMode === m.id;
                 return (
-                  <React.Fragment key={m.id}>
-                    <button
-                      type="button"
-                      title={m.fullTitle}
-                      onClick={() => onUpdateVisualConfig({ visualMode: m.id })}
-                      className={`min-h-[30px] shrink-0 rounded-full px-2.5 py-1 text-[11px] font-medium transition ${
-                        active
-                          ? 'bg-amber-400/20 text-amber-200 ring-1 ring-amber-400/50'
-                          : 'border border-slate-800/80 bg-slate-950/60 text-slate-400 hover:border-slate-600 hover:text-slate-200 sm:border-transparent sm:bg-transparent'
-                      }`}
-                    >
-                      {m.label}
-                    </button>
-
-                    {m.id === 'sacred' && active && (
-                      <div
-                        role="group"
-                        aria-label="Sacred Geometry Form"
-                        className="inline-flex shrink-0 items-center rounded-full border border-amber-400/30 bg-amber-950/40 p-0.5 text-[11px]"
-                      >
-                        {SACRED_FORMS.map((sf) => (
-                          <button
-                            key={sf.id}
-                            type="button"
-                            title={sf.label}
-                            onClick={() => onUpdateVisualConfig({ sacredGeometryForm: sf.id })}
-                            className={`shrink-0 rounded-full px-2 py-0.5 font-medium transition ${
-                              config.sacredGeometryForm === sf.id
-                                ? 'bg-amber-400/25 text-amber-100 ring-1 ring-amber-400/50'
-                                : 'text-slate-300 hover:text-white'
-                            }`}
-                          >
-                            {sf.shortLabel}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </React.Fragment>
+                  <button
+                    key={m.id}
+                    type="button"
+                    title={m.fullTitle}
+                    onClick={() => onUpdateVisualConfig({ visualMode: m.id })}
+                    className={`min-h-[30px] shrink-0 rounded-full px-2.5 py-1 text-[11px] font-medium transition ${
+                      active
+                        ? 'bg-amber-400/20 text-amber-200 ring-1 ring-amber-400/50'
+                        : 'border border-slate-800/80 bg-slate-950/60 text-slate-400 hover:border-slate-600 hover:text-slate-200 sm:border-transparent sm:bg-transparent'
+                    }`}
+                  >
+                    {m.label}
+                  </button>
                 );
               })}
             </div>
@@ -852,6 +827,41 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
               </button>
             </div>
           </div>
+
+          {/* Dedicated Wrapped Sacred Geometry Sub-Row (matches Cymatic sub-bar styling & spacing) */}
+          {config.visualMode === 'sacred' && (
+            <div
+              role="group"
+              aria-label="Sacred Geometry Form"
+              className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-400/20 bg-amber-950/20 px-2.5 py-1.5 text-[11px]"
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[10px] font-semibold tracking-wider text-amber-300/90 uppercase">
+                  Sacred Form
+                </span>
+                <div className="inline-flex flex-wrap items-center gap-0.5 rounded-full border border-amber-400/25 bg-slate-950/75 p-0.5">
+                  {SACRED_FORMS.map((sf) => (
+                    <button
+                      key={sf.id}
+                      type="button"
+                      title={sf.label}
+                      onClick={() => onUpdateVisualConfig({ sacredGeometryForm: sf.id })}
+                      className={`inline-flex min-h-[26px] shrink-0 items-center rounded-full px-2.5 py-0.5 font-medium transition ${
+                        config.sacredGeometryForm === sf.id
+                          ? 'bg-amber-400/25 text-amber-100 ring-1 ring-amber-400/50'
+                          : 'text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      {sf.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <span className="hidden font-mono text-[10px] text-amber-200/70 sm:inline">
+                Harmonic WebGL2 Projection
+              </span>
+            </div>
+          )}
 
           {/* Dedicated Compact Cymatic Sub-Row (keeps primary 8-mode bar cleanly on 1 line) */}
           {config.visualMode === 'cymatic' && (

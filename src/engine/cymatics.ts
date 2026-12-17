@@ -370,6 +370,59 @@ export const CIRCLE_PLATE_MODES: readonly ChladniPlateMode[] = RAW_CIRCLE_MODES.
   })
 );
 
+// Pure Polar Bessel mode table: strictly progressive (m = spokes/2, n = concentric rings) obeying
+// exact Chladni's circular-plate Law f_mn = CHLADNI_CIRCLE_C * (m + 2*n)^2 with beta = 0, h2 = 0
+// so sweeping frequency or scale (0.5x–6.0x / Auto Scale) visibly adds crisp radial rings & spokes.
+const RAW_POLAR_MODES: ReadonlyArray<[number, number]> = [
+  [2,  2], // p= 6 ->   97.92 Hz
+  [3,  2], // p= 7 ->  133.28 Hz (136.1 Hz OM)
+  [4,  2], // p= 8 ->  174.08 Hz (174 Hz)
+  [3,  3], // p= 9 ->  220.32 Hz
+  [4,  3], // p=10 ->  272.00 Hz (285 Hz)
+  [5,  3], // p=11 ->  329.12 Hz (528 Hz @ 0.5x)
+  [6,  3], // p=12 ->  391.68 Hz (396 Hz)
+  [5,  4], // p=13 ->  459.68 Hz (432 Hz)
+  [6,  4], // p=14 ->  533.12 Hz (528 Hz @ 1.0x)
+  [7,  4], // p=15 ->  612.00 Hz (639 Hz @ 1.0x)
+  [8,  4], // p=16 ->  696.32 Hz
+  [7,  5], // p=17 ->  786.08 Hz (741 Hz)
+  [8,  5], // p=18 ->  881.28 Hz (852 Hz / 528 Hz @ 2.0x)
+  [9,  5], // p=19 ->  981.92 Hz (963 Hz @ 1.0x)
+  [10, 5], // p=20 -> 1088.00 Hz
+  [9,  6], // p=21 -> 1199.52 Hz (528 Hz @ 3.0x)
+  [10, 6], // p=22 -> 1316.48 Hz
+  [11, 6], // p=23 -> 1438.88 Hz
+  [12, 6], // p=24 -> 1566.72 Hz (432 Hz @ 6.0x)
+  [11, 7], // p=25 -> 1700.00 Hz
+  [12, 7], // p=26 -> 1838.72 Hz
+  [13, 7], // p=27 -> 1982.88 Hz (528 Hz @ 6.0x)
+  [14, 7], // p=28 -> 2132.48 Hz
+  [13, 8], // p=29 -> 2287.52 Hz (639 Hz @ 6.0x)
+  [14, 8], // p=30 -> 2448.00 Hz
+  [15, 8], // p=31 -> 2613.92 Hz (741 Hz @ 6.0x)
+  [16, 8], // p=32 -> 2785.28 Hz
+  [16, 9], // p=34 -> 3144.32 Hz (852 Hz @ 6.0x)
+  [18, 9], // p=36 -> 3525.12 Hz (963 Hz @ 6.0x)
+  [18,10], // p=38 -> 3927.68 Hz
+  [20,10], // p=40 -> 4352.00 Hz
+  [20,11], // p=42 -> 4798.08 Hz
+  [23,11], // p=45 -> 5508.00 Hz
+  [24,12], // p=48 -> 6266.88 Hz
+];
+
+export const POLAR_PLATE_MODES: readonly ChladniPlateMode[] = RAW_POLAR_MODES.map(([m, n]) => ({
+  id: `polar-${m}-${n}`,
+  geometry: 'circle',
+  p1: m,
+  p2: n,
+  sign: 1,
+  eigenHz: Number((CHLADNI_CIRCLE_C * Math.pow(m + 2 * n, 2)).toFixed(4)),
+  coupling: 1.0,
+  radialBeta: 0,
+  harmonic2Amp: 0,
+  archetype: 'star-web',
+}));
+
 export interface ExcitedChladniMode {
   mode: ChladniPlateMode;
   /** Unnormalized summed Lorentzian response across all active tone layers. */
@@ -424,7 +477,7 @@ export function computeLorentzianPlateModes(
 ): LorentzianPlateResult {
   const isSquare = geometry === 'square';
   const isPurePolar = geometry === 'polar';
-  const bank = isSquare ? SQUARE_PLATE_MODES : CIRCLE_PLATE_MODES;
+  const bank = isSquare ? SQUARE_PLATE_MODES : isPurePolar ? POLAR_PLATE_MODES : CIRCLE_PLATE_MODES;
   const safeGamma = Math.max(0.002, Math.min(0.5, Number.isFinite(gamma) ? gamma : CHLADNI_PLATE_GAMMA));
   const scaleMul = plateScaleToFreqMultiplier(plateScale);
 
