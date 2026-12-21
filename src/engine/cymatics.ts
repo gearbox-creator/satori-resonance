@@ -1264,3 +1264,201 @@ export class VisualCrossDissolveTracker<T extends string = string> {
     };
   }
 }
+
+// ============================================================================
+// v2.3 Slower Meditative Cymatic Auto Scale + 6-10s Resonant Mandala Dwell
+// ============================================================================
+
+export const AUTO_SCALE_MIN = 0.85;
+export const AUTO_SCALE_MAX = 4.20;
+export const AUTO_SCALE_MID = (AUTO_SCALE_MIN + AUTO_SCALE_MAX) * 0.5;
+export const AUTO_SCALE_AMP = (AUTO_SCALE_MAX - AUTO_SCALE_MIN) * 0.5;
+/** Calm ~6-minute base cosine breathing period (2.4x slower than v2.2's 150s sweep). */
+export const AUTO_SCALE_PERIOD_SEC = 360.0;
+export const AUTO_SCALE_DWELL_MIN_SEC = 6.0;
+export const AUTO_SCALE_DWELL_MAX_SEC = 10.0;
+const AUTO_SCALE_LOCK_THRESHOLD = 0.72;
+
+function dwellCosShape(c: number): number {
+  return 1.3 * c - 0.3 * c * c * c;
+}
+
+function invertDwellCosShape(target: number): number {
+  let c = Math.max(-1, Math.min(1, target));
+  for (let i = 0; i < 4; i++) {
+    const err = dwellCosShape(c) - target;
+    c = Math.max(-1, Math.min(1, c - err / (1.3 - 0.9 * c * c)));
+  }
+  return c;
+}
+
+export interface CymaticAutoScaleStepOptions {
+  dtSec: number;
+  geometry: 'circle' | 'polar' | 'square';
+  carrierHz: number;
+  isChladniSand: boolean;
+}
+
+export interface CymaticAutoScaleStepResult {
+  scale: number;
+  isDwelling: boolean;
+  dwellRemainingSec: number;
+  dwellDurationSec: number;
+  lockedModeId: string | null;
+  resonanceSharpness: number;
+}
+
+/**
+ * Meditative Auto Scale controller for Cymatics.
+ * - Sweeps slowly across [0.85x .. 4.20x] (~360s full breath period).
+ * - In Chladni Sand, detects each locked resonant mandala (resonanceSharpness >= 0.72) and
+ *   holds/dwells smoothly for 6–10 seconds so users can soak in each geometry before gliding on.
+ */
+export class CymaticAutoScaleController {
+  private phase = Math.acos(invertDwellCosShape((AUTO_SCALE_MID - 1.0) / AUTO_SCALE_AMP));
+  private currentScale = 1.0;
+  private startScale = 1.0;
+  private entryElapsedSec = 0;
+  private isDwelling = false;
+  private dwellElapsedSec = 0;
+  private dwellTargetSec = 0;
+  private lockedModeId: string | null = null;
+  private lastDwelledModeId: string | null = null;
+  private glideRampElapsedSec = 2.0;
+  private lastSinSign = 1;
+
+  public reset(initialScale = 1.0): void {
+    const clamped = Math.max(AUTO_SCALE_MIN, Math.min(AUTO_SCALE_MAX, Number.isFinite(initialScale) ? initialScale : 1.0));
+    const norm = Math.max(-1, Math.min(1, (AUTO_SCALE_MID - clamped) / AUTO_SCALE_AMP));
+    this.phase = Math.acos(invertDwellCosShape(norm));
+    this.currentScale = clamped;
+    this.startScale = clamped;
+    this.entryElapsedSec = 0;
+    this.isDwelling = false;
+    this.dwellElapsedSec = 0;
+    this.dwellTargetSec = 0;
+    this.lockedModeId = null;
+    this.lastDwelledModeId = null;
+    this.glideRampElapsedSec = 2.0;
+    this.lastSinSign = Math.sin(this.phase) >= 0 ? 1 : -1;
+  }
+
+  public getCurrentScale(): number {
+    return this.currentScale;
+  }
+
+  public step(options: CymaticAutoScaleStepOptions): CymaticAutoScaleStepResult {
+    const safeDt = Math.max(0, Math.min(0.25, Number.isFinite(options.dtSec) ? options.dtSec : 0.016));
+    this.entryElapsedSec += safeDt;
+
+    const evalScaleFromPhase = (p: number): number => {
+      const waveScale = AUTO_SCALE_MID - AUTO_SCALE_AMP * dwellCosShape(Math.cos(p));
+      const entry = Math.min(1, this.entryElapsedSec / 2.0);
+      const entryEase = 0.5 - 0.5 * Math.cos(Math.PI * entry);
+      return this.startScale + (waveScale - this.startScale) * entryEase;
+    };
+
+    if (options.isChladniSand && this.isDwelling) {
+      this.dwellElapsedSec += safeDt;
+      const modal = computeLorentzianPlateModes(
+        options.geometry,
+        [{ hz: options.carrierHz, amp: 1.0 }],
+        this.currentScale
+      );
+
+      if (this.dwellElapsedSec >= this.dwellTargetSec) {
+        this.lastDwelledModeId = this.lockedModeId;
+        this.isDwelling = false;
+        this.dwellElapsedSec = 0;
+        this.dwellTargetSec = 0;
+        this.lockedModeId = null;
+        this.glideRampElapsedSec = 0;
+      }
+
+      return {
+        scale: this.currentScale,
+        isDwelling: this.isDwelling,
+        dwellRemainingSec: this.isDwelling ? Math.max(0, this.dwellTargetSec - this.dwellElapsedSec) : 0,
+        dwellDurationSec: this.dwellTargetSec,
+        lockedModeId: this.lockedModeId,
+        resonanceSharpness: modal.resonanceSharpness,
+      };
+    }
+
+    // Gliding smoothly toward the next resonant scale
+    this.glideRampElapsedSec += safeDt;
+    const preModal = options.isChladniSand
+      ? computeLorentzianPlateModes(
+          options.geometry,
+          [{ hz: options.carrierHz, amp: 1.0 }],
+          this.currentScale
+        )
+      : null;
+
+    const exitProgress = Math.min(1, this.glideRampElapsedSec / 1.5);
+    const exitEase = 0.18 + 0.82 * (0.5 - 0.5 * Math.cos(Math.PI * exitProgress));
+    const approachSlow = preModal
+      ? 1.0 - 0.52 * Math.pow(preModal.resonanceSharpness, 1.45)
+      : 1.0;
+
+    const baseOmega = (Math.PI * 2) / AUTO_SCALE_PERIOD_SEC;
+    this.phase = (this.phase + baseOmega * safeDt * approachSlow * exitEase) % (Math.PI * 2);
+
+    // Clear lastDwelledModeId on sweep direction turnaround (0.85x or 4.20x peak)
+    const sinSign = Math.sin(this.phase) >= 0 ? 1 : -1;
+    if (sinSign !== this.lastSinSign) {
+      this.lastSinSign = sinSign;
+      this.lastDwelledModeId = null;
+    }
+
+    this.currentScale = evalScaleFromPhase(this.phase);
+
+    if (options.isChladniSand) {
+      const postModal = computeLorentzianPlateModes(
+        options.geometry,
+        [{ hz: options.carrierHz, amp: 1.0 }],
+        this.currentScale
+      );
+      const domMode = postModal.topModes[0].mode;
+      const domId = domMode.id;
+
+      // Once we've drifted cleanly away from the previously dwelled mode, allow future re-entry
+      if (this.lastDwelledModeId && domId !== this.lastDwelledModeId && postModal.resonanceSharpness < 0.55) {
+        this.lastDwelledModeId = null;
+      }
+
+      if (postModal.resonanceSharpness >= AUTO_SCALE_LOCK_THRESHOLD && domId !== this.lastDwelledModeId) {
+        const modeSpread01 = ((domMode.p1 * 7 + domMode.p2 * 11) % 7) / 6;
+        const sharpnessBonus = Math.min(
+          1,
+          Math.max(0, (postModal.resonanceSharpness - AUTO_SCALE_LOCK_THRESHOLD) / (1 - AUTO_SCALE_LOCK_THRESHOLD))
+        );
+        const dwellFactor = Math.max(0, Math.min(1, 0.15 + 0.65 * modeSpread01 + 0.20 * sharpnessBonus));
+        this.dwellTargetSec =
+          AUTO_SCALE_DWELL_MIN_SEC +
+          (AUTO_SCALE_DWELL_MAX_SEC - AUTO_SCALE_DWELL_MIN_SEC) * dwellFactor;
+        this.dwellElapsedSec = 0;
+        this.isDwelling = true;
+        this.lockedModeId = domId;
+      }
+
+      return {
+        scale: this.currentScale,
+        isDwelling: this.isDwelling,
+        dwellRemainingSec: this.isDwelling ? this.dwellTargetSec : 0,
+        dwellDurationSec: this.dwellTargetSec,
+        lockedModeId: this.lockedModeId,
+        resonanceSharpness: postModal.resonanceSharpness,
+      };
+    }
+
+    return {
+      scale: this.currentScale,
+      isDwelling: false,
+      dwellRemainingSec: 0,
+      dwellDurationSec: 0,
+      lockedModeId: null,
+      resonanceSharpness: 0,
+    };
+  }
+}

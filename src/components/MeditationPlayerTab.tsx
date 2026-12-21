@@ -22,7 +22,6 @@ import {
   Trash2,
   Upload,
   Vibrate,
-  Waves,
   Wind,
 } from 'lucide-react';
 import {
@@ -55,6 +54,7 @@ import {
   PREBUILT_SESSIONS,
   PROCEDURAL_SCENES,
   getAudioLabel,
+  sharedAudioEngine,
   type GroundingTelemetry,
   type LoadedLocalTrack,
   type LocalTrackClip,
@@ -85,6 +85,8 @@ export function loadSavedSessionsFromStorage(): SessionConfig[] {
       };
       return {
         ...merged,
+        directTrackModulation: false,
+        directTrackModDepth: 0,
         toneLayers: getEffectiveToneLayers(merged),
       };
     });
@@ -361,6 +363,8 @@ export const MeditationPlayerTab: React.FC<MeditationPlayerTabProps> = ({
         };
         return {
           ...merged,
+          directTrackModulation: false,
+          directTrackModDepth: 0,
           toneLayers: getEffectiveToneLayers(merged),
         };
       });
@@ -1163,40 +1167,6 @@ export const MeditationPlayerTab: React.FC<MeditationPlayerTabProps> = ({
                 ))}
               </div>
 
-              {/* Direct Track Modulation */}
-              <div className="mt-2 flex flex-wrap items-center justify-between gap-3 border-t border-slate-800/80 pt-3">
-                <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-200">
-                  <input
-                    type="checkbox"
-                    checked={config.directTrackModulation}
-                    onChange={(e) =>
-                      onChangeConfig((p) => ({ ...p, directTrackModulation: e.target.checked }))
-                    }
-                    className="rounded border-slate-600 bg-slate-900 accent-cyan-400"
-                  />
-                  <Waves className="h-3.5 w-3.5 text-cyan-400" />
-                  Direct Track Modulation (phase-locked breathing on ambient track)
-                </label>
-                {config.directTrackModulation && (
-                  <div className="flex items-center gap-2 text-xs">
-                    <span className="text-slate-400">Depth</span>
-                    <input
-                      type="range"
-                      min={5}
-                      max={100}
-                      value={Math.round(config.directTrackModDepth * 100)}
-                      onChange={(e) =>
-                        onChangeConfig((p) => ({ ...p, directTrackModDepth: Number(e.target.value) / 100 }))
-                      }
-                      className="w-24"
-                    />
-                    <span className="w-8 font-mono text-slate-300">
-                      {Math.round(config.directTrackModDepth * 100)}%
-                    </span>
-                  </div>
-                )}
-              </div>
-
               {/* 3D Spatial Audio Orbit (HRTF) */}
               <div className="mt-2 flex flex-wrap items-center justify-between gap-3 border-t border-slate-800/80 pt-3">
                 <div className="flex flex-wrap items-center gap-2">
@@ -1344,10 +1314,17 @@ export const MeditationPlayerTab: React.FC<MeditationPlayerTabProps> = ({
                 </div>
                 <input
                   type="range"
+                  aria-label={s.label}
                   min={0}
                   max={100}
                   value={Math.round(config[s.key] * 100)}
-                  onChange={(e) => onChangeConfig((p) => ({ ...p, [s.key]: Number(e.target.value) / 100 }))}
+                  onChange={(e) => {
+                    const nextVal = Number(e.target.value) / 100;
+                    if (s.key === 'carrierVolume') {
+                      sharedAudioEngine.setCarrierVolume(nextVal);
+                    }
+                    onChangeConfig((p) => ({ ...p, [s.key]: nextVal }));
+                  }}
                   className="w-full"
                 />
               </label>

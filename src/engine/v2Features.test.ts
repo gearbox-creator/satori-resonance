@@ -16,6 +16,13 @@ import {
   DC_BLOCKER_HZ,
   MASTER_LIMITER_THRESHOLD_DB,
   MAX_FX_FEEDBACK,
+  R2_SUITE_CROSSFADE_SEC,
+  ResonantAudioEngine,
+  SILENCE_TRIM_THRESHOLD_DB,
+  computeCarrierMasterGain,
+  computeGaplessTransitionTiming,
+  createSilentWavBytes,
+  detectDecodedSilenceBounds,
   resolveEffectiveCarrierHz,
   resolveSuiteResumeCursor,
 } from './audioEngine';
@@ -27,6 +34,9 @@ import {
   serializeLaxBinary,
 } from './laxFormat';
 import {
+  AUTO_SCALE_DWELL_MAX_SEC,
+  AUTO_SCALE_DWELL_MIN_SEC,
+  AUTO_SCALE_PERIOD_SEC,
   CHLADNI_CIRCLE_C,
   CHLADNI_CIRCLE_RADIAL_BETA,
   CHLADNI_MORPH_DURATION_SEC,
@@ -34,6 +44,7 @@ import {
   CHLADNI_SQUARE_C,
   CIRCLE_PLATE_MODES,
   ChladniModeMorpher,
+  CymaticAutoScaleController,
   SIGNATURE_FREQUENCIES,
   SQUARE_PLATE_MODES,
   VisualCrossDissolveTracker,
@@ -49,6 +60,14 @@ import {
   mapFrequencyToCymaticMode,
   resolveCymaticDriverTones,
 } from './cymatics';
+import {
+  ADAPTIVE_FRAME_BUDGET_MS,
+  DESKTOP_MAX_DPR,
+  MOBILE_TOUCH_MAX_DPR,
+  computeEffectiveDpr,
+  createAdaptiveBloomState,
+  updateAdaptiveBloomState,
+} from './visualEngine';
 import { decodePresetHash, encodePresetHash } from './shareCodec';
 
 describe('Satori Resonance v2 — Multi-Tone Normalization', () => {
@@ -943,5 +962,207 @@ describe('Satori Resonance v2.2 Wave B — Parabolic Pitch Tracking, Touch-to-Pl
     expect(done.fromKey).toBe('sacred-merkaba');
     expect(done.toKey).toBe('sacred-merkaba');
     expect(done.blend01).toBe(1.0);
+  });
+});
+
+describe('Satori Resonance v2.3 — Field-Test Polish Pass', () => {
+  it('trims leading & trailing MP3 silence below -52 dBFS while safely capping soft intros and scheduling 5.0s hardware-clock crossfades', () => {
+    expect(SILENCE_TRIM_THRESHOLD_DB).toBe(-52);
+    expect(R2_SUITE_CROSSFADE_SEC).toBe(5.0);
+
+    const sr = 1000; // 1 kHz synthetic rate for crisp deterministic math
+    const totalFrames = 20 * sr; // 20s track
+    const chL = new Float32Array(totalFrames);
+    const chR = new Float32Array(totalFrames);
+
+    // 1.2s leading silence (< -52 dBFS = 0.00251), 16.0s audible music, 2.8s trailing silence
+    for (let i = Math.round(1.2 * sr); i < Math.round(17.2 * sr); i++) {
+      chL[i] = 0.35 * Math.sin(i * 0.2);
+      chR[i] = 0.32 * Math.cos(i * 0.2);
+    }
+    // Tiny -65 dBFS digital floor in lead/tail must still be trimmed
+    for (let i = 0; i < Math.round(1.2 * sr); i++) chL[i] = 0.0005;
+    for (let i = Math.round(17.2 * sr); i < totalFrames; i++) chR[i] = 0.0004;
+
+    const bounds = detectDecodedSilenceBounds([chL, chR], sr);
+    expect(bounds.trimmedLeadSec).toBeGreaterThan(1.1);
+    expect(bounds.trimmedLeadSec).toBeLessThanOrEqual(1.25);
+    expect(bounds.trimmedTailSec).toBeGreaterThan(2.7);
+    expect(bounds.trimmedTailSec).toBeLessThanOrEqual(2.85);
+
+    // Intentional 7s ultra-soft intro is safely capped (never clipped past maxLeadTrimSec / 15%)
+    const softIntro = new Float32Array(30 * sr);
+    for (let i = 7 * sr; i < 29 * sr; i++) softIntro[i] = 0.4;
+    const cappedBounds = detectDecodedSilenceBounds([softIntro], sr);
+    expect(cappedBounds.trimmedLeadSec).toBeLessThanOrEqual(2.55);
+    expect(cappedBounds.trimmedLeadSec).toBeGreaterThan(2.0);
+
+    // Completely silent buffer returns untrimmed safely (never produces 0-length AudioBuffer)
+    const silent = new Float32Array(5 * sr);
+    const silentBounds = detectDecodedSilenceBounds([silent], sr);
+    expect(silentBounds.startFrame).toBe(0);
+    expect(silentBounds.endFrame).toBe(silent.length);
+
+    // Hardware-clock transition scheduling places a 5.0s equal-power overlap directly before trimmed end
+    const timing = computeGaplessTransitionTiming(260.0, 12.0, 265.0);
+    expect(timing.fadeSec).toBeCloseTo(5.0, 5);
+    expect(timing.xfadeStartCtxTime).toBeCloseTo(255.0, 5);
+    expect(timing.nextEndCtxTime).toBeCloseTo(520.0, 5);
+  });
+
+  it('generates a valid silent PCM WAV buffer for the independent Android background keep-alive <audio> element', () => {
+    const wav = createSilentWavBytes(1.0, 8000);
+    // Standard 44-byte RIFF/WAVE header + 8000 * 2 bytes of 16-bit mono PCM silence
+    expect(wav.byteLength).toBe(44 + 16000);
+    const header = String.fromCharCode(wav[0], wav[1], wav[2], wav[3], wav[8], wav[9], wav[10], wav[11]);
+    expect(header).toBe('RIFFWAVE');
+    // Verify 100% digital silence in PCM payload
+    let maxSample = 0;
+    for (let i = 44; i < wav.length; i++) {
+      if (wav[i] > maxSample) maxSample = wav[i];
+    }
+    expect(maxSample).toBe(0);
+  });
+
+  it('wires Carrier Tone volume slider directly to the live carrier master gain node via setTargetAtTime and mutes cleanly at 0%', () => {
+    expect(computeCarrierMasterGain(0)).toBe(0);
+    expect(computeCarrierMasterGain(0.0005)).toBe(0);
+    expect(computeCarrierMasterGain(0.5)).toBeCloseTo(0.275, 5);
+    expect(computeCarrierMasterGain(1.0)).toBeCloseTo(0.55, 5);
+    expect(computeCarrierMasterGain(0.5)).toBeGreaterThan(computeCarrierMasterGain(0.2));
+    expect(computeCarrierMasterGain(1.0)).toBeGreaterThan(computeCarrierMasterGain(0.5));
+
+    // Verify live setCarrierVolume calls setTargetAtTime directly on the active carrierGain node
+    const calls: Array<{ value: number; startTime: number; timeConstant: number }> = [];
+    const engine = new ResonantAudioEngine();
+    const internal = engine as unknown as {
+      isPlaying: boolean;
+      groundingActive: boolean;
+      ctx: { currentTime: number };
+      activeConfig: SessionConfig;
+      carrierGain: {
+        gain: {
+          setTargetAtTime: (value: number, startTime: number, timeConstant: number) => void;
+        };
+      };
+    };
+    internal.isPlaying = true;
+    internal.groundingActive = false;
+    internal.ctx = { currentTime: 42.5 };
+    internal.activeConfig = { ...DEFAULT_SESSION_CONFIG };
+    internal.carrierGain = {
+      gain: {
+        setTargetAtTime(value: number, startTime: number, timeConstant: number) {
+          calls.push({ value, startTime, timeConstant });
+        },
+      },
+    };
+
+    const midGain = engine.setCarrierVolume(0.6);
+    const maxGain = engine.setCarrierVolume(1.0);
+    const muteGain = engine.setCarrierVolume(0);
+
+    expect(midGain).toBeCloseTo(0.33, 5);
+    expect(maxGain).toBeCloseTo(0.55, 5);
+    expect(muteGain).toBe(0);
+    expect(calls).toHaveLength(3);
+    expect(calls[0]).toEqual({ value: midGain, startTime: 42.5, timeConstant: 0.03 });
+    expect(calls[1]).toEqual({ value: maxGain, startTime: 42.5, timeConstant: 0.03 });
+    expect(calls[2]).toEqual({ value: 0, startTime: 42.5, timeConstant: 0.03 });
+  });
+
+  it('disables Direct Track Modulation by default while keeping old #preset= links backward-compatible', () => {
+    expect(DEFAULT_SESSION_CONFIG.directTrackModulation).toBe(false);
+    expect(DEFAULT_SESSION_CONFIG.directTrackModDepth).toBe(0);
+
+    const hash = encodePresetHash({
+      ...DEFAULT_SESSION_CONFIG,
+      directTrackModulation: true,
+      directTrackModDepth: 0.45,
+    });
+    const decoded = decodePresetHash(hash);
+    expect(decoded).not.toBeNull();
+    expect(decoded!.directTrackModulation).toBe(false);
+    expect(decoded!.directTrackModDepth).toBe(0);
+  });
+
+  it('caps DPR cleanly (1.5 desktop, 1.25 mobile/touch) and dials down Velvet Bloom when rolling frame time exceeds 22 ms', () => {
+    expect(DESKTOP_MAX_DPR).toBe(1.5);
+    expect(MOBILE_TOUCH_MAX_DPR).toBe(1.25);
+    expect(ADAPTIVE_FRAME_BUDGET_MS).toBe(22.0);
+
+    expect(computeEffectiveDpr(3.0, false)).toBe(1.5);
+    expect(computeEffectiveDpr(1.25, false)).toBe(1.25);
+    expect(computeEffectiveDpr(3.0, true)).toBe(1.25);
+    expect(computeEffectiveDpr(1.0, true)).toBe(1.0);
+
+    // Healthy 16.6ms frames preserve full bloom
+    let bloom = createAdaptiveBloomState();
+    for (let i = 0; i < 20; i++) {
+      bloom = updateAdaptiveBloomState(bloom, 16.6);
+    }
+    expect(bloom.bloomScale).toBe(1.0);
+    expect(bloom.skipBloomPasses).toBe(false);
+
+    // Slow 32ms frames push rolling average > 22 ms and automatically dial down / skip bloom passes
+    for (let i = 0; i < 25; i++) {
+      bloom = updateAdaptiveBloomState(bloom, 32.0);
+    }
+    expect(bloom.rollingFrameMs).toBeGreaterThan(22.0);
+    expect(bloom.bloomScale).toBeLessThan(0.2);
+    expect(bloom.skipBloomPasses).toBe(true);
+  });
+
+  it('slows Chladni Sand Auto Scale and dwells 6–10 seconds on each locked resonant mandala before gliding to the next', () => {
+    expect(AUTO_SCALE_PERIOD_SEC).toBeGreaterThanOrEqual(300);
+    expect(AUTO_SCALE_DWELL_MIN_SEC).toBe(6.0);
+    expect(AUTO_SCALE_DWELL_MAX_SEC).toBe(10.0);
+
+    const ctrl = new CymaticAutoScaleController();
+    ctrl.reset(1.0);
+
+    const dt = 0.1; // 100ms simulation ticks
+    const dwells: Array<{ modeId: string; durationSec: number; scale: number }> = [];
+    let inDwell = false;
+    let activeModeId = '';
+    let activeDwellSec = 0;
+    let activeScale = 1.0;
+
+    // Simulate 65 seconds of Chladni Sand Auto Scale at 528 Hz
+    for (let step = 0; step < 650; step++) {
+      const res = ctrl.step({
+        dtSec: dt,
+        geometry: 'circle',
+        carrierHz: 528,
+        isChladniSand: true,
+      });
+
+      if (res.isDwelling) {
+        if (!inDwell) {
+          inDwell = true;
+          activeModeId = res.lockedModeId ?? '';
+          activeDwellSec = dt;
+          activeScale = res.scale;
+        } else {
+          activeDwellSec += dt;
+          // While dwelling on a locked mandala, scale stays rock-steady!
+          expect(res.scale).toBeCloseTo(activeScale, 5);
+        }
+      } else if (inDwell) {
+        dwells.push({ modeId: activeModeId, durationSec: activeDwellSec, scale: activeScale });
+        inDwell = false;
+        activeDwellSec = 0;
+      }
+    }
+
+    // Must complete at least 2 distinct locked mandala dwells within 65s, each lasting 6–10 seconds!
+    expect(dwells.length).toBeGreaterThanOrEqual(2);
+    for (const d of dwells) {
+      expect(d.durationSec).toBeGreaterThanOrEqual(5.9);
+      expect(d.durationSec).toBeLessThanOrEqual(10.2);
+    }
+    // Consecutive dwells advance to distinct resonant mandalas
+    expect(dwells[0].modeId).not.toBe(dwells[1].modeId);
+    expect(dwells[1].scale).toBeGreaterThan(dwells[0].scale);
   });
 });

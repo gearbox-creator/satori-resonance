@@ -37,7 +37,7 @@ import {
   type VisualShaderMode,
 } from '../data/presets';
 import { sharedAudioEngine, type GroundingTelemetry } from '../engine/audioEngine';
-import { computeLorentzianPlateModes, mapCanvasPointerToPlate } from '../engine/cymatics';
+import { CymaticAutoScaleController, mapCanvasPointerToPlate } from '../engine/cymatics';
 import {
   HolographicVisualEngine,
   SAFE_PULSE_THRESHOLD,
@@ -170,24 +170,6 @@ const COLOR_PALETTES: Array<{ id: VisualPaletteId; label: string }> = [
   { id: 'solar-amber', label: 'Solar Amber' },
 ];
 
-const AUTO_SCALE_MID = 2.525;
-const AUTO_SCALE_AMP = 1.675; // seamless cosine breathing between 0.85x and 4.20x
-const AUTO_SCALE_PERIOD_SEC = 150.0; // calm meditative ~150s cycle with resonant lock dwell
-
-/** Smooth peak-dwelling wave shaping on c = cos(theta) in [-1, 1] (3.25x flatter near peaks). */
-function dwellCosShape(c: number): number {
-  return 1.3 * c - 0.3 * c * c * c;
-}
-
-function invertDwellCosShape(target: number): number {
-  let c = Math.max(-1, Math.min(1, target));
-  for (let i = 0; i < 4; i++) {
-    const err = dwellCosShape(c) - target;
-    c = Math.max(-1, Math.min(1, c - err / (1.3 - 0.9 * c * c)));
-  }
-  return c;
-}
-
 function formatMiniClock(sec: number): string {
   const s = Math.max(0, Math.floor(sec));
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
@@ -217,9 +199,7 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
   const [liveAutoScale, setLiveAutoScale] = useState<number | null>(null);
   const autoScaleRef = useRef({
     wasEnabled: false,
-    startTimeMs: 0,
-    startRaw: 1.0,
-    phase: Math.acos((AUTO_SCALE_MID - 1.0) / AUTO_SCALE_AMP),
+    controller: new CymaticAutoScaleController(),
     currentScale: 1.0,
     lastUiSyncMs: 0,
   });
@@ -374,33 +354,18 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
         if (autoScaleEnabled) {
           if (!as.wasEnabled) {
             as.wasEnabled = true;
-            as.startTimeMs = nowOrbMs;
-            as.startRaw = manualScale;
-            const norm = Math.max(-1, Math.min(1, (AUTO_SCALE_MID - manualScale) / AUTO_SCALE_AMP));
-            as.phase = Math.acos(invertDwellCosShape(norm));
+            as.controller.reset(manualScale);
             as.currentScale = manualScale;
             as.lastUiSyncMs = 0;
           }
 
-          // Resonant lock dwell: in Chladni Sand, slow smoothly when locked onto a brass-plate
-          // eigenfrequency so each mandala dwells gracefully before gliding to the next mode.
-          let dwellSpeed = 1.0;
-          if (cfg.visualMode === 'cymatic' && (cfg.cymaticMedium ?? 'water') === 'sand') {
-            const liveModal = computeLorentzianPlateModes(
-              cfg.cymaticGeometry ?? 'circle',
-              [{ hz: toneHz[0], amp: 1.0 }],
-              as.currentScale
-            );
-            dwellSpeed = 1.0 - 0.72 * Math.pow(liveModal.resonanceSharpness, 1.45);
-          }
-
-          as.phase = (as.phase + ((Math.PI * 2) / AUTO_SCALE_PERIOD_SEC) * dtOrb * dwellSpeed) % (Math.PI * 2);
-          const rawCos = Math.cos(as.phase);
-          const waveScale = AUTO_SCALE_MID - AUTO_SCALE_AMP * dwellCosShape(rawCos);
-          const elapsedSec = Math.max(0, (nowOrbMs - as.startTimeMs) / 1000);
-          const entry = Math.min(1, elapsedSec / 2.0);
-          const entryEase = 0.5 - 0.5 * Math.cos(Math.PI * entry);
-          effectiveCymaticScale = as.startRaw + (waveScale - as.startRaw) * entryEase;
+          const stepResult = as.controller.step({
+            dtSec: dtOrb,
+            geometry: cfg.cymaticGeometry ?? 'circle',
+            carrierHz: toneHz[0],
+            isChladniSand: cfg.visualMode === 'cymatic' && (cfg.cymaticMedium ?? 'water') === 'sand',
+          });
+          effectiveCymaticScale = stepResult.scale;
           as.currentScale = effectiveCymaticScale;
           if (nowOrbMs - as.lastUiSyncMs >= 110) {
             as.lastUiSyncMs = nowOrbMs;
@@ -890,16 +855,17 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
           </div>
         )}
 
-        {/* Pure Fullscreen Minimal Floating Pill (fades in on move/tap, fades to 0 after 2.5s) */}
+        {/* Pure Fullscreen Minimal Floating HUD (fades in on move/tap, wraps neatly inside desktop & mobile safe areas) */}
         {isFullscreen && (
           <div
-            className={`fixed inset-x-0 bottom-7 z-50 flex justify-center px-4 pb-[env(safe-area-inset-bottom)] transition-opacity duration-500 ${
+            className={`fixed inset-x-0 bottom-4 z-50 flex justify-center px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pl-[max(0.75rem,env(safe-area-inset-left))] pr-[max(0.75rem,env(safe-area-inset-right))] transition-opacity duration-500 sm:bottom-7 ${
               fsPillVisible ? 'pointer-events-auto opacity-100' : 'pointer-events-none opacity-0'
             }`}
           >
             <div
+              data-testid="fullscreen-hud-bar"
               onClick={(e) => e.stopPropagation()}
-              className="pointer-events-auto inline-flex items-center gap-2 rounded-full border border-white/15 bg-black/70 px-3 py-2 text-xs text-slate-100 shadow-2xl backdrop-blur-xl"
+              className="pointer-events-auto flex w-fit max-w-[calc(100vw-1.5rem)] flex-wrap items-center justify-center gap-1.5 rounded-3xl border border-white/15 bg-black/75 px-3 py-2 text-xs text-slate-100 shadow-2xl backdrop-blur-xl"
             >
               <button
                 type="button"
@@ -908,7 +874,7 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
                   onPlayPause();
                   bumpFsActivity();
                 }}
-                className="inline-flex items-center gap-1.5 rounded-full bg-amber-400/90 px-3.5 py-1.5 font-semibold text-slate-950 transition hover:bg-amber-300"
+                className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full bg-amber-400/90 px-3.5 py-1.5 font-semibold text-slate-950 transition hover:bg-amber-300"
               >
                 {isPlaying ? <Pause className="h-3.5 w-3.5 fill-current" /> : <Play className="h-3.5 w-3.5 fill-current" />}
                 {isPlaying ? 'Pause' : 'Resume'}
@@ -923,7 +889,7 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
                     onGroundNow();
                     bumpFsActivity();
                   }}
-                  className="inline-flex items-center gap-1.5 rounded-full border border-amber-400/40 bg-amber-500/15 px-3 py-1.5 font-medium text-amber-200 transition hover:bg-amber-500/25 disabled:opacity-70"
+                  className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-amber-400/40 bg-amber-500/15 px-3 py-1.5 font-medium text-amber-200 transition hover:bg-amber-500/25 disabled:opacity-70"
                 >
                   <Sun className="h-3.5 w-3.5" />
                   {grounding.active ? `Grounding ${formatMiniClock(grounding.remainingSec)}` : 'Ground Now (90s)'}
@@ -938,7 +904,7 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
                     setFsShowBreathHalo((v) => !v);
                     bumpFsActivity();
                   }}
-                  className={`inline-flex items-center gap-1 rounded-full border px-3 py-1.5 font-medium transition ${
+                  className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-3 py-1.5 font-medium transition ${
                     fsShowBreathHalo
                       ? 'border-cyan-400/50 bg-cyan-500/20 text-cyan-200'
                       : 'border-white/15 bg-white/5 text-slate-300 hover:bg-white/15'
@@ -956,7 +922,7 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
                     e.stopPropagation();
                     onSetSleepBlackout(true);
                   }}
-                  className="inline-flex items-center gap-1.5 rounded-full border border-indigo-400/40 bg-indigo-500/15 px-3 py-1.5 font-medium text-indigo-200 transition hover:bg-indigo-500/25"
+                  className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-indigo-400/40 bg-indigo-500/15 px-3 py-1.5 font-medium text-indigo-200 transition hover:bg-indigo-500/25"
                   title="Pure #000000 OLED blackout at 0 fps + 3-minute exponential audio sleep fade"
                 >
                   <Moon className="h-3.5 w-3.5" />
@@ -967,7 +933,7 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
               <button
                 type="button"
                 onClick={handleExitFullscreen}
-                className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-white/5 px-3 py-1.5 font-medium text-slate-200 transition hover:bg-white/15 hover:text-white"
+                className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-white/15 bg-white/5 px-3 py-1.5 font-medium text-slate-200 transition hover:bg-white/15 hover:text-white"
               >
                 <Minimize2 className="h-3.5 w-3.5" />
                 Exit Fullscreen
@@ -1252,7 +1218,7 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
                         onUpdateVisualConfig({ cymaticAutoScale: true });
                       }
                     }}
-                    title="Seamless meditative ~100s cosine breathing between 0.85× and 4.2×"
+                    title="Calm meditative sweep between 0.85× and 4.2× with 6–10s resonant mandala dwell"
                     className={`rounded-full px-2 py-0.5 text-[10px] font-semibold tracking-wide transition ${
                       config.cymaticAutoScale
                         ? 'bg-cyan-400/25 text-cyan-100 ring-1 ring-cyan-400/60'

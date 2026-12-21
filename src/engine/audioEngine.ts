@@ -130,7 +130,218 @@ export const MAX_LOCAL_STITCH_TRACKS = 10;
 export const DC_BLOCKER_HZ = 30;
 export const MAX_FX_FEEDBACK = 0.35;
 export const MASTER_LIMITER_THRESHOLD_DB = -1;
+export const R2_SUITE_CROSSFADE_SEC = 5.0;
+export const SILENCE_TRIM_THRESHOLD_DB = -52;
+export const SILENCE_TRIM_THRESHOLD_AMP = Math.pow(10, SILENCE_TRIM_THRESHOLD_DB / 20);
+export const SILENCE_TRIM_MAX_LEAD_SEC = 2.5;
+export const SILENCE_TRIM_MAX_TAIL_SEC = 5.0;
 const MAX_CACHED_R2_BUFFERS = 6;
+
+/**
+ * Generates a tiny, valid 16-bit mono PCM silent WAV file in memory for the independent
+ * Android Chrome background/screen-off `<audio>` keep-alive element (never routed through
+ * MediaElementAudioSourceNode so it cannot introduce clock-drift crackling).
+ */
+export function createSilentWavBytes(durationSec = 1.0, sampleRate = 8000): Uint8Array<ArrayBuffer> {
+  const safeRate = Math.max(8000, Math.min(48000, Math.round(sampleRate)));
+  const numSamples = Math.max(800, Math.round(Math.max(0.1, durationSec) * safeRate));
+  const dataBytes = numSamples * 2; // 16-bit mono PCM
+  const buf = new ArrayBuffer(44 + dataBytes);
+  const view = new DataView(buf);
+  const writeAscii = (offset: number, text: string) => {
+    for (let i = 0; i < text.length; i++) {
+      view.setUint8(offset + i, text.charCodeAt(i));
+    }
+  };
+  writeAscii(0, 'RIFF');
+  view.setUint32(4, 36 + dataBytes, true);
+  writeAscii(8, 'WAVE');
+  writeAscii(12, 'fmt ');
+  view.setUint32(16, 16, true);       // PCM chunk size
+  view.setUint16(20, 1, true);        // PCM format
+  view.setUint16(22, 1, true);        // 1 channel (mono)
+  view.setUint32(24, safeRate, true);
+  view.setUint32(28, safeRate * 2, true);
+  view.setUint16(32, 2, true);        // block align
+  view.setUint16(34, 16, true);       // bits per sample
+  writeAscii(36, 'data');
+  view.setUint32(40, dataBytes, true);
+  // PCM sample bytes default to 0 (true digital silence)
+  return new Uint8Array(buf);
+}
+
+/**
+ * Maps the Carrier Tone UI slider (0..1) to the master carrier bus gain with exact 0 mute at 0%.
+ */
+export function computeCarrierMasterGain(carrierVolume01: number): number {
+  const clamped = Math.max(0, Math.min(1, Number.isFinite(carrierVolume01) ? carrierVolume01 : 0));
+  if (clamped <= 0.001) return 0;
+  return clamped * 0.55;
+}
+
+export interface DecodedTrimBounds {
+  startFrame: number;
+  endFrame: number;
+  trimmedLeadSec: number;
+  trimmedTailSec: number;
+}
+
+/**
+ * Scans inward from both ends of decoded PCM channels to detect leading/trailing MP3 encoder
+ * silence below `-52 dBFS`, capped safely so intentional soft ambient intros/outros are never clipped.
+ */
+export function detectDecodedSilenceBounds(
+  channels: ReadonlyArray<Float32Array>,
+  sampleRate: number,
+  options: {
+    thresholdDb?: number;
+    maxLeadTrimSec?: number;
+    maxTailTrimSec?: number;
+    padSec?: number;
+  } = {}
+): DecodedTrimBounds {
+  const length = channels[0]?.length ?? 0;
+  if (length === 0 || sampleRate <= 0) {
+    return { startFrame: 0, endFrame: length, trimmedLeadSec: 0, trimmedTailSec: 0 };
+  }
+
+  const thresholdDb = options.thresholdDb ?? SILENCE_TRIM_THRESHOLD_DB;
+  const threshold = Math.pow(10, thresholdDb / 20);
+  const maxLeadSec = Math.max(0, options.maxLeadTrimSec ?? SILENCE_TRIM_MAX_LEAD_SEC);
+  const maxTailSec = Math.max(0, options.maxTailTrimSec ?? SILENCE_TRIM_MAX_TAIL_SEC);
+  const padFrames = Math.max(0, Math.round((options.padSec ?? 0.01) * sampleRate));
+
+  const maxLeadFrame = Math.min(Math.floor(maxLeadSec * sampleRate), Math.floor(length * 0.15));
+  const maxTailFrames = Math.min(Math.floor(maxTailSec * sampleRate), Math.floor(length * 0.25));
+  const numCh = channels.length;
+
+  let firstLoud = -1;
+  for (let i = 0; i < length; i++) {
+    let peak = 0;
+    for (let c = 0; c < numCh; c++) {
+      const v = Math.abs(channels[c][i]);
+      if (v > peak) peak = v;
+    }
+    if (peak >= threshold) {
+      firstLoud = i;
+      break;
+    }
+  }
+
+  if (firstLoud === -1) {
+    return { startFrame: 0, endFrame: length, trimmedLeadSec: 0, trimmedTailSec: 0 };
+  }
+
+  let lastLoud = firstLoud;
+  for (let i = length - 1; i >= firstLoud; i--) {
+    let peak = 0;
+    for (let c = 0; c < numCh; c++) {
+      const v = Math.abs(channels[c][i]);
+      if (v > peak) peak = v;
+    }
+    if (peak >= threshold) {
+      lastLoud = i;
+      break;
+    }
+  }
+
+  const cappedStart = Math.min(firstLoud, maxLeadFrame);
+  const cappedEnd = Math.max(lastLoud + 1, length - maxTailFrames);
+
+  const startFrame = Math.max(0, cappedStart - padFrames);
+  const endFrame = Math.min(length, cappedEnd + padFrames);
+  const minRemain = Math.min(length, Math.max(1, Math.floor(sampleRate * 0.25)));
+
+  if (endFrame - startFrame < minRemain) {
+    return { startFrame: 0, endFrame: length, trimmedLeadSec: 0, trimmedTailSec: 0 };
+  }
+
+  return {
+    startFrame,
+    endFrame,
+    trimmedLeadSec: startFrame / sampleRate,
+    trimmedTailSec: (length - endFrame) / sampleRate,
+  };
+}
+
+/**
+ * Returns a silence-trimmed copy of a decoded AudioBuffer with a 5ms cosine edge micro-fade
+ * on any trimmed boundary to guarantee click-free gapless transitions.
+ */
+export function trimAudioBufferSilence(
+  ctx: BaseAudioContext,
+  buffer: AudioBuffer,
+  options?: {
+    thresholdDb?: number;
+    maxLeadTrimSec?: number;
+    maxTailTrimSec?: number;
+    padSec?: number;
+  }
+): AudioBuffer {
+  const channels: Float32Array[] = [];
+  for (let c = 0; c < buffer.numberOfChannels; c++) {
+    channels.push(buffer.getChannelData(c));
+  }
+  const bounds = detectDecodedSilenceBounds(channels, buffer.sampleRate, options);
+  const trimmedTotalSec = bounds.trimmedLeadSec + bounds.trimmedTailSec;
+  if (trimmedTotalSec < 0.005 || (bounds.startFrame === 0 && bounds.endFrame === buffer.length)) {
+    return buffer;
+  }
+
+  const newLen = bounds.endFrame - bounds.startFrame;
+  const trimmed = ctx.createBuffer(buffer.numberOfChannels, newLen, buffer.sampleRate);
+  const fadeFrames = Math.min(Math.floor(buffer.sampleRate * 0.005), Math.floor(newLen / 4));
+
+  for (let c = 0; c < buffer.numberOfChannels; c++) {
+    const src = channels[c].subarray(bounds.startFrame, bounds.endFrame);
+    const dst = trimmed.getChannelData(c);
+    dst.set(src);
+    if (bounds.startFrame > 0 && fadeFrames > 1) {
+      for (let i = 0; i < fadeFrames; i++) {
+        const w = 0.5 - 0.5 * Math.cos((Math.PI * i) / fadeFrames);
+        dst[i] *= w;
+      }
+    }
+    if (bounds.endFrame < buffer.length && fadeFrames > 1) {
+      for (let i = 0; i < fadeFrames; i++) {
+        const w = 0.5 - 0.5 * Math.cos((Math.PI * i) / fadeFrames);
+        dst[newLen - 1 - i] *= w;
+      }
+    }
+  }
+
+  return trimmed;
+}
+
+export interface GaplessTransitionTiming {
+  xfadeStartCtxTime: number;
+  fadeSec: number;
+  nextEndCtxTime: number;
+}
+
+/**
+ * Computes sample-accurate AudioContext hardware-clock timing for a 5.0s equal-power
+ * overlap crossfade before the current trimmed movement ends.
+ */
+export function computeGaplessTransitionTiming(
+  currentEndCtxTime: number,
+  nowCtxTime: number,
+  nextDurationSec: number,
+  desiredCrossfadeSec = R2_SUITE_CROSSFADE_SEC
+): GaplessTransitionTiming {
+  const safeNextDur = Math.max(0.5, nextDurationSec);
+  const remaining = Math.max(0.25, currentEndCtxTime - nowCtxTime);
+  const fadeSec = Math.max(
+    0.25,
+    Math.min(desiredCrossfadeSec, remaining * 0.9, safeNextDur * 0.45)
+  );
+  const xfadeStartCtxTime = Math.max(nowCtxTime + 0.02, currentEndCtxTime - fadeSec);
+  return {
+    xfadeStartCtxTime,
+    fadeSec,
+    nextEndCtxTime: xfadeStartCtxTime + safeNextDur,
+  };
+}
 
 export interface SuitePlaybackCursor {
   trackId: string | null;
@@ -1490,7 +1701,6 @@ function buildResonantVoice(
   destination: AudioNode,
   startTime: number,
   pan = 0,
-  reverbSend?: AudioNode,
   keyLock = false
 ): VoiceRig {
   const outputGain = ctx.createGain();
@@ -1529,12 +1739,6 @@ function buildResonantVoice(
     panner.connect(destination);
   } else {
     tailNode.connect(destination);
-    if (reverbSend) {
-      const sendGain = ctx.createGain();
-      sendGain.gain.setValueAtTime(keyLock ? 0.28 : 0.22, startTime);
-      tailNode.connect(sendGain);
-      sendGain.connect(reverbSend);
-    }
   }
 
   const partials: Array<{ ratio: number; gain: number; detuneHz: number }> =
@@ -1604,6 +1808,8 @@ export class ResonantAudioEngine {
   private masterGain: GainNode | null = null;
   private fxBus: MasterAmbienceBus | null = null;
   private carrierGain: GainNode | null = null;
+  private carrierReverbSend: GainNode | null = null;
+  private carrierOrbitTap: GainNode | null = null;
   private entrainmentGain: GainNode | null = null;
   private ambientGain: GainNode | null = null;
   private ambientInputNode: GainNode | null = null;
@@ -1612,11 +1818,6 @@ export class ResonantAudioEngine {
   private orbitWetGain: GainNode | null = null;
   private orbitDryGain: GainNode | null = null;
   private orbitAngleRad = 0;
-
-  private ambientFilter: BiquadFilterNode | null = null;
-  private ambientModLfo: OscillatorNode | null = null;
-  private ambientModLfoAmp: GainNode | null = null;
-  private ambientModFilterAmp: GainNode | null = null;
 
   private isoLfo: OscillatorNode | null = null;
   private leftVoice: VoiceRig | null = null;
@@ -1627,7 +1828,6 @@ export class ResonantAudioEngine {
     level: number;
     gain: GainNode;
     voice: VoiceRig;
-    overtoneTap?: GainNode;
   }> = [];
   private activeAmbientHandle: AmbientSceneHandle | null = null;
   private secondaryHandles = new Map<
@@ -1661,6 +1861,84 @@ export class ResonantAudioEngine {
   private movementOffsetSec = 0;
 
   private contextInterruptListenerBound = false;
+  private bgKeepAliveAudio: HTMLAudioElement | null = null;
+  private bgKeepAliveUrl: string | null = null;
+
+  /**
+   * Independent tiny silent looped <audio> element backed by an in-memory WAV Blob URL.
+   * NEVER routed into MediaElementAudioSourceNode, so it prevents Android Chrome from
+   * suspending AudioContext on background/screen-off without causing clock-drift crackling.
+   */
+  private ensureBgKeepAliveAudio(): HTMLAudioElement | null {
+    if (this.bgKeepAliveAudio) return this.bgKeepAliveAudio;
+    if (typeof window === 'undefined' || typeof Audio === 'undefined' || typeof URL === 'undefined') {
+      return null;
+    }
+    try {
+      const wavBytes = createSilentWavBytes(1.0, 8000);
+      const blob = new Blob([wavBytes], { type: 'audio/wav' });
+      const url = URL.createObjectURL(blob);
+      const audio = new Audio(url);
+      audio.loop = true;
+      audio.preload = 'auto';
+      audio.muted = false;
+      audio.volume = 1.0;
+      audio.setAttribute('playsinline', '');
+      this.bgKeepAliveUrl = url;
+      this.bgKeepAliveAudio = audio;
+      return audio;
+    } catch {
+      return null;
+    }
+  }
+
+  private startBgKeepAlive(): void {
+    const audio = this.ensureBgKeepAliveAudio();
+    if (!audio) return;
+    try {
+      audio.loop = true;
+      audio.muted = false;
+      audio.volume = 1.0;
+      if (audio.paused) {
+        const p = audio.play();
+        if (p && typeof p.catch === 'function') {
+          void p.catch(() => {});
+        }
+      }
+    } catch {
+      // ignore autoplay blocks before user gesture
+    }
+  }
+
+  private pauseBgKeepAlive(): void {
+    if (!this.bgKeepAliveAudio) return;
+    try {
+      if (!this.bgKeepAliveAudio.paused) {
+        this.bgKeepAliveAudio.pause();
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  /**
+   * Keeps Web Audio running across Android Chrome backgrounding, screen-off, and tab transitions.
+   */
+  public ensureBackgroundPlayback(): void {
+    if (!this.isPlaying) return;
+    if (this.ctx && this.ctx.state !== 'running') {
+      void this.ctx.resume().catch(() => {});
+    }
+    this.startBgKeepAlive();
+  }
+
+  public getBackgroundKeepAliveState(): { created: boolean; hasBlobUrl: boolean; paused: boolean } {
+    return {
+      created: Boolean(this.bgKeepAliveAudio),
+      hasBlobUrl: Boolean(this.bgKeepAliveUrl),
+      paused: this.bgKeepAliveAudio ? this.bgKeepAliveAudio.paused : true,
+    };
+  }
 
   public ensureContext(): AudioContext {
     if (!this.ctx) {
@@ -1678,18 +1956,16 @@ export class ResonantAudioEngine {
       this.contextInterruptListenerBound = true;
       const ctxRef = this.ctx;
       ctxRef.onstatechange = () => {
-        // Recover gracefully from Bluetooth disconnects or OS audio interruptions while playing
+        // Recover gracefully from Bluetooth disconnects, backgrounding, or OS interruptions while playing
         const state = ctxRef.state as string;
         if (this.isPlaying && (state === 'suspended' || state === 'interrupted')) {
-          if (typeof document === 'undefined' || !document.hidden) {
-            void ctxRef.resume().catch(() => {});
-          }
+          this.ensureBackgroundPlayback();
         }
       };
       if (typeof document !== 'undefined') {
         document.addEventListener('visibilitychange', () => {
-          if (!document.hidden && this.isPlaying && this.ctx && this.ctx.state !== 'running') {
-            void this.ctx.resume().catch(() => {});
+          if (this.isPlaying) {
+            this.ensureBackgroundPlayback();
           }
         });
       }
@@ -1905,8 +2181,8 @@ export class ResonantAudioEngine {
   }
 
   /**
-   * Fetch & decode an R2 suite movement via native Web Audio decodeAudioData() with LRU caching
-   * and concurrent-request deduplication (zero <audio> / MediaElementAudioSourceNode clock drift).
+   * Fetch, decode, and trim leading/trailing MP3 encoder silence (< -52 dBFS) for an R2 suite movement
+   * via native Web Audio decodeAudioData() with LRU caching and concurrent-request deduplication.
    */
   private async fetchAndDecodeR2Track(ctx: BaseAudioContext, url: string): Promise<AudioBuffer> {
     const cached = this.prebuiltBufferCache.get(url);
@@ -1928,13 +2204,14 @@ export class ResonantAudioEngine {
       }
       const raw = await res.arrayBuffer();
       const decoded = await ctx.decodeAudioData(raw.slice(0));
-      this.prebuiltBufferCache.set(url, decoded);
+      const trimmed = trimAudioBufferSilence(ctx, decoded);
+      this.prebuiltBufferCache.set(url, trimmed);
       while (this.prebuiltBufferCache.size > MAX_CACHED_R2_BUFFERS) {
         const oldestKey = this.prebuiltBufferCache.keys().next().value;
         if (oldestKey === undefined || oldestKey === url) break;
         this.prebuiltBufferCache.delete(oldestKey);
       }
-      return decoded;
+      return trimmed;
     })();
 
     this.inflightDecodes.set(cacheKey, task);
@@ -1946,9 +2223,10 @@ export class ResonantAudioEngine {
   }
 
   /**
-   * Native Web Audio R2 Suite Deck (fetch -> decodeAudioData -> AudioBufferSourceNode).
-   * Eliminates Android Chrome MediaElementAudioSourceNode buffer-underrun crackling, pre-fetches
-   * the next movement for seamless equal-power crossfades, and supports sample-accurate Resume.
+   * Native Web Audio R2 Suite Deck (fetch -> decodeAudioData -> silence trim -> hardware-clock scheduled
+   * AudioBufferSourceNode). Pre-decodes and schedules the next movement directly on the AudioContext
+   * hardware clock with a smooth 5.0s equal-power overlap crossfade so transitions remain 100% gapless
+   * even when the tab is backgrounded or the phone screen is locked.
    */
   private async buildNativeR2AlbumRig(
     ctx: AudioContext,
@@ -1969,21 +2247,37 @@ export class ResonantAudioEngine {
     }
     outGain.connect(destination);
 
+    const effectiveCrossfadeSec = Math.max(0.5, Math.min(R2_SUITE_CROSSFADE_SEC, crossfadeSec || R2_SUITE_CROSSFADE_SEC));
+
     let disposed = false;
     let currentTrackIdx = Math.max(0, Math.min(urls.length - 1, options.initialTrackIdx ?? 0));
-    let crossfading = false;
     let monitorTimer: number | null = null;
-    let transitionSeq = 0;
+    let scheduleSeq = 0;
 
     interface NativeDeck {
       source: AudioBufferSourceNode | null;
       gain: GainNode;
       buffer: AudioBuffer | null;
       url: string | null;
+      trackIdx: number;
       startedAtCtxTime: number;
       startOffsetSec: number;
+      endCtxTime: number;
       cleanupTimer: number | null;
     }
+
+    interface ScheduledTransition {
+      seq: number;
+      outIdx: 0 | 1;
+      inIdx: 0 | 1;
+      nextTrackIdx: number;
+      xfadeStartCtxTime: number;
+      fadeSec: number;
+      nextEndCtxTime: number;
+      promoted: boolean;
+    }
+
+    let scheduledNext: ScheduledTransition | null = null;
 
     const makeDeck = (initialGain: number): NativeDeck => {
       const gain = ctx.createGain();
@@ -1994,8 +2288,10 @@ export class ResonantAudioEngine {
         gain,
         buffer: null,
         url: null,
+        trackIdx: 0,
         startedAtCtxTime: initNow,
         startOffsetSec: 0,
+        endCtxTime: initNow,
         cleanupTimer: null,
       };
     };
@@ -2004,7 +2300,7 @@ export class ResonantAudioEngine {
     let activeDeckIdx: 0 | 1 = 0;
 
     // Equal-power crossfade curves (cos / sin)
-    const curveLen = 32;
+    const curveLen = 48;
     const fadeOutCurve = new Float32Array(curveLen);
     const fadeInCurve = new Float32Array(curveLen);
     for (let i = 0; i < curveLen; i++) {
@@ -2034,16 +2330,6 @@ export class ResonantAudioEngine {
       }
     };
 
-    const prefetchNextMovement = (afterTrackIdx: number) => {
-      if (disposed || urls.length <= 1) return;
-      const nextIdx = (afterTrackIdx + 1) % urls.length;
-      const nextUrl = urls[nextIdx];
-      if (!nextUrl || this.prebuiltBufferCache.has(nextUrl)) return;
-      void this.fetchAndDecodeR2Track(ctx, nextUrl).catch(() => {
-        // retry naturally when transition fires
-      });
-    };
-
     const getDeckCurrentOffset = (deck: NativeDeck): number => {
       if (!deck.buffer) return deck.startOffsetSec;
       const dur = Math.max(0.001, deck.buffer.duration);
@@ -2056,9 +2342,11 @@ export class ResonantAudioEngine {
       deckIdx: 0 | 1,
       buffer: AudioBuffer,
       url: string,
+      trackIdx: number,
       offsetSec: number,
+      whenCtxTime: number,
       fadeInDurationSec: number
-    ) => {
+    ): number => {
       const deck = decks[deckIdx];
       stopDeckSource(deck);
 
@@ -2066,45 +2354,142 @@ export class ResonantAudioEngine {
         buffer.duration > 0.1
           ? Math.max(0, Math.min(buffer.duration - 0.05, offsetSec))
           : 0;
-      const now = Math.max(startTime, ctx.currentTime);
+      const startAt = Math.max(ctx.currentTime, whenCtxTime);
       const src = ctx.createBufferSource();
       src.buffer = buffer;
       src.loop = urls.length === 1;
       src.connect(deck.gain);
 
-      deck.gain.gain.cancelScheduledValues(now);
+      deck.gain.gain.cancelScheduledValues(startAt);
       if (fadeInDurationSec > 0.05) {
-        deck.gain.gain.setValueAtTime(0.0001, now);
-        deck.gain.gain.setValueCurveAtTime(fadeInCurve, now, fadeInDurationSec);
+        deck.gain.gain.setValueAtTime(0.0001, startAt);
+        deck.gain.gain.setValueCurveAtTime(fadeInCurve, startAt, fadeInDurationSec);
       } else {
-        deck.gain.gain.setValueAtTime(1.0, now);
+        deck.gain.gain.setValueAtTime(1.0, startAt);
       }
 
-      src.start(now, safeOffset);
+      src.start(startAt, safeOffset);
+      const endCtxTime = startAt + Math.max(0.05, buffer.duration - safeOffset);
       deck.source = src;
       deck.buffer = buffer;
       deck.url = url;
-      deck.startedAtCtxTime = now;
+      deck.trackIdx = trackIdx;
+      deck.startedAtCtxTime = startAt;
       deck.startOffsetSec = safeOffset;
+      deck.endCtxTime = endCtxTime;
+      return endCtxTime;
     };
 
-    const transitionToTrack = async (
+    const promoteScheduledTransition = (tr: ScheduledTransition) => {
+      if (disposed || tr.promoted || tr.seq !== scheduleSeq) return;
+      tr.promoted = true;
+      scheduledNext = null;
+      activeDeckIdx = tr.inIdx;
+      currentTrackIdx = tr.nextTrackIdx;
+      this.selectedMovementIdx = tr.nextTrackIdx;
+      this.movementOffsetSec = getDeckCurrentOffset(decks[tr.inIdx]);
+      stopDeckSource(decks[tr.outIdx]);
+      void scheduleNextOnHardwareClock(tr.nextTrackIdx, tr.inIdx, tr.nextEndCtxTime);
+    };
+
+    const scheduleNextOnHardwareClock = async (
+      fromTrackIdx: number,
+      outIdx: 0 | 1,
+      outEndCtxTime: number
+    ) => {
+      if (disposed || urls.length <= 1) return;
+      const mySeq = scheduleSeq;
+      const nextTrackIdx = (fromTrackIdx + 1) % urls.length;
+      const nextUrl = urls[nextTrackIdx];
+      if (!nextUrl) return;
+
+      let nextBuffer: AudioBuffer;
+      try {
+        nextBuffer = await this.fetchAndDecodeR2Track(ctx, nextUrl);
+      } catch (err) {
+        if (!disposed && mySeq === scheduleSeq) {
+          this.reportAudioError(
+            `Audio movement failed to decode (${nextUrl}): ${err instanceof Error ? err.message : String(err)}`,
+            err
+          );
+        }
+        return;
+      }
+
+      if (disposed || mySeq !== scheduleSeq) return;
+
+      const outDeck = decks[outIdx];
+      const inIdx: 0 | 1 = outIdx === 0 ? 1 : 0;
+      const timing = computeGaplessTransitionTiming(
+        outEndCtxTime,
+        ctx.currentTime,
+        nextBuffer.duration,
+        effectiveCrossfadeSec
+      );
+
+      // Schedule outgoing equal-power fade-out directly on the Web Audio hardware clock
+      try {
+        outDeck.gain.gain.cancelScheduledValues(timing.xfadeStartCtxTime);
+        outDeck.gain.gain.setValueAtTime(1.0, timing.xfadeStartCtxTime);
+        outDeck.gain.gain.setValueCurveAtTime(fadeOutCurve, timing.xfadeStartCtxTime, timing.fadeSec);
+        outDeck.source?.stop(timing.xfadeStartCtxTime + timing.fadeSec + 0.05);
+      } catch {
+        // ignore if source already ended
+      }
+
+      // Schedule incoming movement directly on the Web Audio hardware clock at exact overlap start
+      const nextEndCtxTime = startBufferOnDeck(
+        inIdx,
+        nextBuffer,
+        nextUrl,
+        nextTrackIdx,
+        0,
+        timing.xfadeStartCtxTime,
+        timing.fadeSec
+      );
+
+      const transition: ScheduledTransition = {
+        seq: mySeq,
+        outIdx,
+        inIdx,
+        nextTrackIdx,
+        xfadeStartCtxTime: timing.xfadeStartCtxTime,
+        fadeSec: timing.fadeSec,
+        nextEndCtxTime,
+        promoted: false,
+      };
+      scheduledNext = transition;
+
+      if (outDeck.source) {
+        outDeck.source.onended = () => {
+          promoteScheduledTransition(transition);
+        };
+      }
+    };
+
+    const manualJumpToTrack = async (
       targetTrackIdx: number,
-      customFadeSec?: number,
+      customFadeSec = 0.85,
       targetOffsetSec = 0
     ) => {
       if (disposed || urls.length === 0) return;
-      const mySeq = ++transitionSeq;
+      const mySeq = ++scheduleSeq;
       const clampedTarget = ((targetTrackIdx % urls.length) + urls.length) % urls.length;
       const targetUrl = urls[clampedTarget];
-      crossfading = true;
+
+      // Cancel any previously hardware-scheduled upcoming movement
+      const outIdx: 0 | 1 = activeDeckIdx;
+      const inIdx: 0 | 1 = outIdx === 0 ? 1 : 0;
+      if (scheduledNext) {
+        stopDeckSource(decks[scheduledNext.inIdx]);
+        scheduledNext = null;
+      }
 
       let nextBuffer: AudioBuffer;
       try {
         nextBuffer = await this.fetchAndDecodeR2Track(ctx, targetUrl);
       } catch (err) {
-        if (!disposed && mySeq === transitionSeq) {
-          crossfading = false;
+        if (!disposed && mySeq === scheduleSeq) {
           this.reportAudioError(
             `Audio movement failed to decode (${targetUrl}): ${err instanceof Error ? err.message : String(err)}`,
             err
@@ -2113,26 +2498,25 @@ export class ResonantAudioEngine {
         return;
       }
 
-      if (disposed || mySeq !== transitionSeq) return;
+      if (disposed || mySeq !== scheduleSeq) return;
 
-      const outIdx: 0 | 1 = activeDeckIdx;
-      const inIdx: 0 | 1 = outIdx === 0 ? 1 : 0;
       const outDeck = decks[outIdx];
-
-      const outDur = outDeck.buffer ? outDeck.buffer.duration : 60;
-      const outPos = getDeckCurrentOffset(outDeck);
-      const rem = Math.max(0.4, outDur - outPos);
-      const safeFade =
-        typeof customFadeSec === 'number'
-          ? Math.max(0.25, customFadeSec)
-          : Math.max(0.5, Math.min(crossfadeSec, rem, outDur * 0.35, nextBuffer.duration * 0.35));
-
+      const safeFade = Math.max(0.25, Math.min(customFadeSec, nextBuffer.duration * 0.4));
       const now = ctx.currentTime;
+
       outDeck.gain.gain.cancelScheduledValues(now);
       outDeck.gain.gain.setValueAtTime(Math.max(0.0001, outDeck.gain.gain.value || 1.0), now);
       outDeck.gain.gain.setValueCurveAtTime(fadeOutCurve, now, safeFade);
 
-      startBufferOnDeck(inIdx, nextBuffer, targetUrl, targetOffsetSec, safeFade);
+      const newEndCtxTime = startBufferOnDeck(
+        inIdx,
+        nextBuffer,
+        targetUrl,
+        clampedTarget,
+        targetOffsetSec,
+        now,
+        safeFade
+      );
       activeDeckIdx = inIdx;
       currentTrackIdx = clampedTarget;
       this.selectedMovementIdx = clampedTarget;
@@ -2144,23 +2528,30 @@ export class ResonantAudioEngine {
       outDeck.cleanupTimer = window.setTimeout(() => {
         if (disposed) return;
         stopDeckSource(outDeck);
-        crossfading = false;
-      }, Math.round((safeFade + 0.15) * 1000));
+      }, Math.round((safeFade + 0.12) * 1000));
 
-      prefetchNextMovement(clampedTarget);
+      void scheduleNextOnHardwareClock(clampedTarget, inIdx, newEndCtxTime);
     };
 
-    // Decode & mount initial movement immediately at the exact paused/requested offset
+    // Decode, trim, and mount initial movement immediately at the exact paused/requested offset
     const initialUrl = urls[currentTrackIdx];
     const initialOffset = Math.max(0, options.initialMovementOffsetSec ?? 0);
     if (initialUrl) {
       try {
         const firstBuf = await this.fetchAndDecodeR2Track(ctx, initialUrl);
         if (!disposed) {
-          startBufferOnDeck(0, firstBuf, initialUrl, initialOffset, 0);
+          const endCtxTime = startBufferOnDeck(
+            0,
+            firstBuf,
+            initialUrl,
+            currentTrackIdx,
+            initialOffset,
+            Math.max(startTime, ctx.currentTime),
+            0
+          );
           this.selectedMovementIdx = currentTrackIdx;
           this.movementOffsetSec = initialOffset;
-          prefetchNextMovement(currentTrackIdx);
+          void scheduleNextOnHardwareClock(currentTrackIdx, 0, endCtxTime);
         }
       } catch (err) {
         if (!disposed) {
@@ -2172,31 +2563,34 @@ export class ResonantAudioEngine {
       }
     }
 
+    // Lightweight housekeeping timer to keep UI cursor synced & promote transitions if onended lags
     if (!disposed && urls.length > 1) {
       monitorTimer = window.setInterval(() => {
-        if (disposed || crossfading) return;
-        const active = decks[activeDeckIdx];
-        if (!active.buffer) return;
-        const dur = active.buffer.duration;
-        if (dur <= 0) return;
-        const pos = getDeckCurrentOffset(active);
-        const safeFade = Math.min(crossfadeSec, dur * 0.35);
-        const remaining = dur - pos;
-        if (remaining <= safeFade) {
-          void transitionToTrack((currentTrackIdx + 1) % urls.length);
+        if (disposed) return;
+        const tr = scheduledNext;
+        if (tr && !tr.promoted && ctx.currentTime >= tr.xfadeStartCtxTime + tr.fadeSec + 0.08) {
+          promoteScheduledTransition(tr);
         }
-      }, 200);
+      }, 250);
     }
+
+    const resolveLiveDeckAndIdx = (): { deck: NativeDeck; trackIdx: number } => {
+      const tr = scheduledNext;
+      if (tr && !tr.promoted && ctx.currentTime >= tr.xfadeStartCtxTime + tr.fadeSec * 0.5) {
+        return { deck: decks[tr.inIdx], trackIdx: tr.nextTrackIdx };
+      }
+      return { deck: decks[activeDeckIdx], trackIdx: currentTrackIdx };
+    };
 
     return {
       outputGain: outGain,
-      getActiveTrackIndex: () => currentTrackIdx,
+      getActiveTrackIndex: () => resolveLiveDeckAndIdx().trackIdx,
       getPlaybackPosition: () => {
-        const active = decks[activeDeckIdx];
+        const { deck: active, trackIdx } = resolveLiveDeckAndIdx();
         const hasBuf = Boolean(active?.buffer);
         return {
-          activeUrl: active?.url ?? urls[currentTrackIdx] ?? null,
-          movementIndex: currentTrackIdx,
+          activeUrl: active?.url ?? urls[trackIdx] ?? null,
+          movementIndex: trackIdx,
           movementOffsetSec: active ? getDeckCurrentOffset(active) : initialOffset,
           durationSec: active?.buffer?.duration ?? 0,
           readyState: hasBuf ? 4 : 1,
@@ -2206,11 +2600,12 @@ export class ResonantAudioEngine {
       jumpToTrack: (targetIdx: number) => {
         if (disposed || urls.length === 0) return;
         const clamped = Math.max(0, Math.min(urls.length - 1, targetIdx));
-        void transitionToTrack(clamped, 0.85, 0);
+        void manualJumpToTrack(clamped, 0.85, 0);
       },
       stop: () => {
         disposed = true;
-        transitionSeq++;
+        scheduleSeq++;
+        scheduledNext = null;
         if (monitorTimer !== null) {
           window.clearInterval(monitorTimer);
           monitorTimer = null;
@@ -2248,18 +2643,15 @@ export class ResonantAudioEngine {
     const ctx = this.ensureContext();
     const decodedTracks: AudioBuffer[] = [];
     for (const url of urls) {
-      let decoded = this.prebuiltBufferCache.get(url);
-      if (!decoded) {
-        const res = await fetch(url, { mode: 'cors' });
-        if (!res.ok) continue;
-        const raw = await res.arrayBuffer();
-        decoded = await ctx.decodeAudioData(raw);
-        this.prebuiltBufferCache.set(url, decoded);
+      try {
+        const decoded = await this.fetchAndDecodeR2Track(ctx, url);
+        decodedTracks.push(decoded);
+      } catch {
+        // skip unavailable movement
       }
-      decodedTracks.push(decoded);
     }
     if (decodedTracks.length === 0) return null;
-    const xfade = Math.max(4, Math.min(20, suite.crossfadeSec ?? 12));
+    const xfade = R2_SUITE_CROSSFADE_SEC;
     const stitched =
       decodedTracks.length === 1
         ? decodedTracks[0]
@@ -2328,10 +2720,9 @@ export class ResonantAudioEngine {
     const prebuilt = PREBUILT_SESSIONS.find((p) => p.id === trackId);
     if (prebuilt && isPrebuiltSessionReady(prebuilt)) {
       const urls = getPrebuiltTrackUrls(prebuilt);
-      const xfadeSec = Math.max(4, Math.min(20, prebuilt.crossfadeSec ?? 12));
+      const xfadeSec = R2_SUITE_CROSSFADE_SEC;
 
-      // Live AudioContext: native Web Audio fetch -> decodeAudioData -> AudioBufferSourceNode
-      // (zero MediaElementAudioSourceNode clock-drift crackle on Android Chrome + exact Resume!)
+      // Live AudioContext: native Web Audio fetch -> decodeAudioData -> silence trim -> hardware-clock 5.0s xfade
       if (typeof AudioContext !== 'undefined' && ctx instanceof AudioContext) {
         return this.buildNativeR2AlbumRig(ctx, urls, xfadeSec, destination, startTime, {
           fadeInSec: options.fadeInSec,
@@ -2340,23 +2731,15 @@ export class ResonantAudioEngine {
         });
       }
 
-      // OfflineAudioContext (44.1 kHz MP3 export): decode & equal-power stitch all tracks in suite
+      // OfflineAudioContext (44.1 kHz MP3 export): decode, silence-trim & equal-power stitch all tracks in suite
       const decodedTracks: AudioBuffer[] = [];
       for (const url of urls) {
-        let decoded = this.prebuiltBufferCache.get(url);
-        if (!decoded || decoded.sampleRate !== ctx.sampleRate) {
-          try {
-            const res = await fetch(url, { mode: 'cors' });
-            if (res.ok) {
-              const raw = await res.arrayBuffer();
-              decoded = await ctx.decodeAudioData(raw);
-              this.prebuiltBufferCache.set(url, decoded);
-            }
-          } catch {
-            decoded = undefined;
-          }
+        try {
+          const decoded = await this.fetchAndDecodeR2Track(ctx, url);
+          decodedTracks.push(decoded);
+        } catch {
+          // skip failed movement
         }
-        if (decoded) decodedTracks.push(decoded);
       }
 
       if (decodedTracks.length > 0) {
@@ -2484,7 +2867,6 @@ export class ResonantAudioEngine {
       try {
         entry.voice.outputGain.disconnect();
         entry.gain.disconnect();
-        entry.overtoneTap?.disconnect();
       } catch {
         // ignore
       }
@@ -2501,7 +2883,14 @@ export class ResonantAudioEngine {
     }
     this.secondaryHandles.clear();
     stopSafe(this.isoLfo);
-    stopSafe(this.ambientModLfo);
+
+    for (const node of [this.carrierReverbSend, this.carrierOrbitTap]) {
+      try {
+        node?.disconnect();
+      } catch {
+        // ignore
+      }
+    }
 
     this.leftVoice = null;
     this.rightVoice = null;
@@ -2513,12 +2902,10 @@ export class ResonantAudioEngine {
     this.orbitDryGain = null;
     this.fxBus = null;
     this.isoLfo = null;
-    this.ambientModLfo = null;
-    this.ambientModLfoAmp = null;
-    this.ambientModFilterAmp = null;
-    this.ambientFilter = null;
     this.masterGain = null;
     this.carrierGain = null;
+    this.carrierReverbSend = null;
+    this.carrierOrbitTap = null;
     this.entrainmentGain = null;
     this.ambientGain = null;
     this.groundingActive = false;
@@ -2571,7 +2958,6 @@ export class ResonantAudioEngine {
           try {
             entry.voice.outputGain.disconnect();
             entry.gain.disconnect();
-            entry.overtoneTap?.disconnect();
           } catch {
             // ignore
           }
@@ -2609,17 +2995,8 @@ export class ResonantAudioEngine {
           layerGain,
           now,
           pan,
-          this.fxBus.wetSend,
           Boolean(config.keyLockHarmonics)
         );
-
-        let overtoneTap: GainNode | undefined;
-        if (this.orbitInputNode) {
-          overtoneTap = ctx.createGain();
-          overtoneTap.gain.setValueAtTime(0.14 / Math.sqrt(Math.max(1, norm.activeCount)), now);
-          layerGain.connect(overtoneTap);
-          overtoneTap.connect(this.orbitInputNode);
-        }
 
         nextVoices.push({
           id: layer.id,
@@ -2627,12 +3004,27 @@ export class ResonantAudioEngine {
           level: layer.level,
           gain: layerGain,
           voice,
-          overtoneTap,
         });
       }
     }
 
     this.toneLayerVoices = nextVoices;
+  }
+
+  /**
+   * Direct click-free Carrier Tone master gain control (sweeps 0%..100% live via setTargetAtTime
+   * across all dry, cathedral reverb, and 3D orbit carrier sends; mutes cleanly to exact 0 at 0%).
+   */
+  public setCarrierVolume(volume01: number): number {
+    const safeVol = Math.max(0, Math.min(1, Number.isFinite(volume01) ? volume01 : 0));
+    if (this.activeConfig) {
+      this.activeConfig.carrierVolume = safeVol;
+    }
+    const targetGain = computeCarrierMasterGain(safeVol);
+    if (this.ctx && this.carrierGain && this.isPlaying && !this.groundingActive) {
+      this.carrierGain.gain.setTargetAtTime(targetGain, this.ctx.currentTime, 0.03);
+    }
+    return targetGain;
   }
 
   /**
@@ -2756,6 +3148,10 @@ export class ResonantAudioEngine {
     this.activeConfig = { ...config, entrainmentCurve: { ...config.entrainmentCurve } };
     this.onEndedCallback = onEnded ?? null;
 
+    // Kick off the independent silent looped <audio> keep-alive synchronously inside the user gesture
+    // so Android Chrome keeps AudioContext running when the tab is backgrounded or screen locks.
+    this.startBgKeepAlive();
+
     const ctx = this.ensureContext();
     if (ctx.state !== 'running') {
       await ctx.resume();
@@ -2822,9 +3218,15 @@ export class ResonantAudioEngine {
     this.fxBus = fxBus;
 
     const carrierGain = ctx.createGain();
-    carrierGain.gain.setValueAtTime(config.carrierVolume * 0.4, now);
+    carrierGain.gain.setValueAtTime(computeCarrierMasterGain(config.carrierVolume), now);
     carrierGain.connect(fxBus.dryInput);
+    // Post-fader cathedral reverb send so Carrier Tone slider controls 100% of dry + wet loudness (0% = true mute!)
+    const carrierReverbSend = ctx.createGain();
+    carrierReverbSend.gain.setValueAtTime(config.keyLockHarmonics ? 0.28 : 0.22, now);
+    carrierGain.connect(carrierReverbSend);
+    carrierReverbSend.connect(fxBus.wetSend);
     this.carrierGain = carrierGain;
+    this.carrierReverbSend = carrierReverbSend;
 
     const entrainmentGain = ctx.createGain();
     entrainmentGain.gain.setValueAtTime(config.entrainmentVolume * 0.4, now);
@@ -2872,42 +3274,10 @@ export class ResonantAudioEngine {
       this.isoLfo = isoLfo;
     }
 
+    // Clean, undistorted full-bandwidth stereo ambient/R2 bus (no Direct Track amplitude chopping)
     const ambientInputNode = ctx.createGain();
     ambientInputNode.gain.setValueAtTime(1.0, now);
-
-    const filter = ctx.createBiquadFilter();
-    filter.type = 'lowpass';
-    filter.frequency.setValueAtTime(config.directTrackModulation ? 2800 : 18000, now);
-    filter.Q.setValueAtTime(0.7, now);
-
-    const modGain = ctx.createGain();
-    modGain.gain.setValueAtTime(1.0, now);
-
-    const modLfo = ctx.createOscillator();
-    modLfo.type = 'sine';
-    modLfo.frequency.setValueAtTime(Math.max(0.5, this.currentModHz), now);
-
-    const modLfoAmp = ctx.createGain();
-    modLfoAmp.gain.setValueAtTime(
-      config.directTrackModulation ? config.directTrackModDepth * 0.24 : 0,
-      now
-    );
-
-    const modFilterAmp = ctx.createGain();
-    modFilterAmp.gain.setValueAtTime(
-      config.directTrackModulation ? config.directTrackModDepth * 1400 : 0,
-      now
-    );
-
-    modLfo.connect(modLfoAmp);
-    modLfoAmp.connect(modGain.gain);
-    modLfo.connect(modFilterAmp);
-    modFilterAmp.connect(filter.frequency);
-    modLfo.start(now);
-
-    ambientInputNode.connect(filter);
-    filter.connect(modGain);
-    modGain.connect(ambientGain);
+    ambientInputNode.connect(ambientGain);
 
     // 3D Spatial Audio Orbit Bus (HRTF PannerNode orbiting 360° around the listener)
     const orbitInputNode = ctx.createGain();
@@ -2941,16 +3311,19 @@ export class ResonantAudioEngine {
       orbitWetGain.connect(ambientInputNode);
     }
 
+    // Post-fader carrier spatial orbit tap (scales 100% with carrierGain; 0% = true mute!)
+    const carrierOrbitTap = ctx.createGain();
+    carrierOrbitTap.gain.setValueAtTime(0.14, now);
+    carrierGain.connect(carrierOrbitTap);
+    carrierOrbitTap.connect(orbitInputNode);
+    this.carrierOrbitTap = carrierOrbitTap;
+
     this.ambientInputNode = ambientInputNode;
     this.orbitInputNode = orbitInputNode;
     this.orbitDryGain = orbitDryGain;
     this.orbitWetGain = orbitWetGain;
     this.orbitAngleRad = 0;
     this.lastBreathPhaseIdx = -1;
-    this.ambientFilter = filter;
-    this.ambientModLfo = modLfo;
-    this.ambientModLfoAmp = modLfoAmp;
-    this.ambientModFilterAmp = modFilterAmp;
 
     // Mount 1..4 equal-power normalized carrier tone layers (with subtle 3D orbit tap)
     this.syncToneLayersLive(config, now);
@@ -3003,7 +3376,7 @@ export class ResonantAudioEngine {
 
       const toneSoften = Math.max(0.0001, 1.0 - Math.max(0, (gp - 0.42) / 0.48));
       const masterFade = Math.max(0.0001, 1.0 - Math.max(0, (gp - 0.58) / 0.42));
-      this.carrierGain?.gain.setTargetAtTime(this.activeConfig.carrierVolume * 0.4 * toneSoften, now, 0.12);
+      this.carrierGain?.gain.setTargetAtTime(computeCarrierMasterGain(this.activeConfig.carrierVolume) * toneSoften, now, 0.12);
       this.entrainmentGain?.gain.setTargetAtTime(this.activeConfig.entrainmentVolume * 0.4 * toneSoften, now, 0.12);
       this.masterGain?.gain.setTargetAtTime(this.activeConfig.masterVolume * 0.72 * masterFade, now, 0.12);
     } else {
@@ -3062,9 +3435,6 @@ export class ResonantAudioEngine {
 
     if (this.isoLfo) {
       this.isoLfo.frequency.setTargetAtTime(Math.max(0.5, modHz), now, 0.08);
-    }
-    if (this.ambientModLfo) {
-      this.ambientModLfo.frequency.setTargetAtTime(Math.max(0.5, modHz), now, 0.08);
     }
 
     // 3D HRTF Spatial Audio Orbit smooth 360° motion (20 Hz control rate)
@@ -3153,7 +3523,7 @@ export class ResonantAudioEngine {
     const now = this.ctx.currentTime;
     if (!this.groundingActive) {
       this.masterGain?.gain.setTargetAtTime(Math.max(0.0001, next.masterVolume * 0.72), now, 0.06);
-      this.carrierGain?.gain.setTargetAtTime(next.carrierVolume * 0.4, now, 0.06);
+      this.carrierGain?.gain.setTargetAtTime(computeCarrierMasterGain(next.carrierVolume), now, 0.03);
       this.entrainmentGain?.gain.setTargetAtTime(next.entrainmentVolume * 0.4, now, 0.06);
     }
     this.ambientGain?.gain.setTargetAtTime(next.ambientVolume * 0.8, now, 0.06);
@@ -3165,20 +3535,6 @@ export class ResonantAudioEngine {
 
     if (next.entrainmentMode === 'isochronic' && this.leftVoice) {
       this.glideVoiceFrequency(this.leftVoice, audibleCarrierHz, now, 0.05);
-    }
-
-    if (this.ambientFilter && this.ambientModLfoAmp && this.ambientModFilterAmp) {
-      this.ambientFilter.frequency.setTargetAtTime(next.directTrackModulation ? 2800 : 18000, now, 0.12);
-      this.ambientModLfoAmp.gain.setTargetAtTime(
-        next.directTrackModulation ? next.directTrackModDepth * 0.24 : 0,
-        now,
-        0.1
-      );
-      this.ambientModFilterAmp.gain.setTargetAtTime(
-        next.directTrackModulation ? next.directTrackModDepth * 1400 : 0,
-        now,
-        0.1
-      );
     }
 
     // Live 3D Spatial Orbit toggle smoothing
@@ -3211,6 +3567,7 @@ export class ResonantAudioEngine {
   }
 
   public stop(resetOffset = true): void {
+    this.pauseBgKeepAlive();
     if (this.ctx && this.masterGain && this.isPlaying) {
       const now = this.ctx.currentTime;
       try {
@@ -3506,8 +3863,12 @@ export class ResonantAudioEngine {
     const fxBus = buildMasterAmbienceBus(offline, masterGain, 0);
 
     const carrierGain = offline.createGain();
-    carrierGain.gain.setValueAtTime(config.carrierVolume * 0.4, 0);
+    carrierGain.gain.setValueAtTime(computeCarrierMasterGain(config.carrierVolume), 0);
     carrierGain.connect(fxBus.dryInput);
+    const offlineCarrierReverbSend = offline.createGain();
+    offlineCarrierReverbSend.gain.setValueAtTime(config.keyLockHarmonics ? 0.28 : 0.22, 0);
+    carrierGain.connect(offlineCarrierReverbSend);
+    offlineCarrierReverbSend.connect(fxBus.wetSend);
 
     const entrainmentGain = offline.createGain();
     entrainmentGain.gain.setValueAtTime(config.entrainmentVolume * 0.4, 0);
@@ -3536,7 +3897,6 @@ export class ResonantAudioEngine {
         layerGain,
         0,
         pan,
-        fxBus.wetSend,
         Boolean(config.keyLockHarmonics)
       );
     });
@@ -3609,39 +3969,8 @@ export class ResonantAudioEngine {
       buildResonantVoice(offline, audibleCarrierHz, config.voicing, isoGain, 0, 0);
     }
 
-    const filter = offline.createBiquadFilter();
-    filter.type = 'lowpass';
-    filter.frequency.setValueAtTime(config.directTrackModulation ? 2800 : 18000, 0);
-    filter.Q.setValueAtTime(0.7, 0);
-
-    const modGain = offline.createGain();
-    modGain.gain.setValueAtTime(1.0, 0);
-
-    if (config.directTrackModulation && config.directTrackModDepth > 0) {
-      const modLfo = offline.createOscillator();
-      modLfo.type = 'sine';
-      modLfo.frequency.setValueAtTime(Math.max(0.5, startHz), 0);
-      scheduleCurve(config.entrainmentCurve, config.dynamicDrift, config.brainwaveState, (t, hz) => {
-        modLfo.frequency.linearRampToValueAtTime(Math.max(0.5, hz), t);
-      });
-
-      const amp = offline.createGain();
-      amp.gain.setValueAtTime(config.directTrackModDepth * 0.24, 0);
-      modLfo.connect(amp);
-      amp.connect(modGain.gain);
-
-      const filtAmp = offline.createGain();
-      filtAmp.gain.setValueAtTime(config.directTrackModDepth * 1400, 0);
-      modLfo.connect(filtAmp);
-      filtAmp.connect(filter.frequency);
-
-      modLfo.start(0);
-    }
-
-    filter.connect(modGain);
-    modGain.connect(ambientGain);
-
-    await this.mountAmbientSource(offline, config.trackId, filter, fxBus, audibleCarrierHz, 0, {
+    // Clean, undistorted full-bandwidth stereo ambient/R2 bus (no Direct Track amplitude chopping)
+    await this.mountAmbientSource(offline, config.trackId, ambientGain, fxBus, audibleCarrierHz, 0, {
       fadeInSec: 0,
       offlineDurationSec: durationSec,
     });
@@ -3652,7 +3981,7 @@ export class ResonantAudioEngine {
       .filter((l) => l.enabled && l.sceneId && l.sceneId !== 'scene-none' && l.volume > 0.001);
 
     if (activeSecondary.length > 0) {
-      let secondaryDest: AudioNode = filter;
+      let secondaryDest: AudioNode = ambientGain;
       if (config.spatialOrbitEnabled && typeof offline.createStereoPanner === 'function') {
         const orbitStereo = offline.createStereoPanner();
         orbitStereo.pan.setValueAtTime(0, 0);
@@ -3666,7 +3995,7 @@ export class ResonantAudioEngine {
         orbitLfo.connect(orbitDepth);
         orbitDepth.connect(orbitStereo.pan);
         orbitLfo.start(0);
-        orbitStereo.connect(filter);
+        orbitStereo.connect(ambientGain);
         secondaryDest = orbitStereo;
       }
 

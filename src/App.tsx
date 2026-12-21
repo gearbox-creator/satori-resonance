@@ -439,6 +439,10 @@ export function App() {
     handleJumpToMovement(nextIdx);
   }, [suiteTrackCount, activeMovementIndex, handleJumpToMovement]);
 
+  const handleEnsureAudioActive = useCallback(() => {
+    sharedAudioEngine.ensureBackgroundPlayback();
+  }, []);
+
   useMediaSession({
     title: activeSavedAlbumName && config.trackId === 'local' ? activeSavedAlbumName : config.name,
     carrierHz: config.carrierHz,
@@ -454,6 +458,7 @@ export function App() {
     onStop: handleStop,
     onPreviousTrack: suiteTrackCount > 1 ? handleMediaPrevTrack : undefined,
     onNextTrack: suiteTrackCount > 1 ? handleMediaNextTrack : undefined,
+    onEnsureAudioActive: handleEnsureAudioActive,
   });
 
   const handleGroundNow = useCallback(() => {

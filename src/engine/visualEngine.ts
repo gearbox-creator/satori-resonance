@@ -19,6 +19,49 @@ import {
 } from './cymatics';
 
 export const SAFE_PULSE_THRESHOLD = 0.35;
+export const DESKTOP_MAX_DPR = 1.5;
+export const MOBILE_TOUCH_MAX_DPR = 1.25;
+export const ADAPTIVE_FRAME_BUDGET_MS = 22.0;
+
+/**
+ * Caps WebGL2 canvas DPR to 1.5 on desktop and 1.25 on touch/mobile viewports to eliminate
+ * fill-rate choppiness while preserving crisp visuals.
+ */
+export function computeEffectiveDpr(devicePixelRatio: number, isTouchOrMobile: boolean): number {
+  const safeDpr = Number.isFinite(devicePixelRatio) && devicePixelRatio > 0 ? devicePixelRatio : 1;
+  return Math.min(safeDpr, isTouchOrMobile ? MOBILE_TOUCH_MAX_DPR : DESKTOP_MAX_DPR);
+}
+
+export interface AdaptiveBloomState {
+  rollingFrameMs: number;
+  bloomScale: number;       // 0..1 multiplier on Velvet Bloom strength
+  skipBloomPasses: boolean; // skip H/V quarter-res bloom FBO passes under load
+}
+
+export function createAdaptiveBloomState(): AdaptiveBloomState {
+  return { rollingFrameMs: 16.67, bloomScale: 1.0, skipBloomPasses: false };
+}
+
+/**
+ * Lightweight rolling frame-time monitor: when rolling frame time exceeds 22 ms,
+ * dials down Velvet Bloom intensity and skips bloom passes so rendering stays silky smooth.
+ */
+export function updateAdaptiveBloomState(
+  prev: AdaptiveBloomState,
+  frameDtMs: number
+): AdaptiveBloomState {
+  const clampedDt = Math.max(4, Math.min(100, Number.isFinite(frameDtMs) ? frameDtMs : 16.67));
+  const rollingFrameMs = prev.rollingFrameMs * 0.88 + clampedDt * 0.12;
+  let bloomScale = prev.bloomScale;
+  if (rollingFrameMs > ADAPTIVE_FRAME_BUDGET_MS) {
+    const pressure = Math.min(1, (rollingFrameMs - ADAPTIVE_FRAME_BUDGET_MS) / 10);
+    bloomScale = Math.max(0, bloomScale - (0.08 + pressure * 0.14));
+  } else if (rollingFrameMs < 18.5) {
+    bloomScale = Math.min(1, bloomScale + 0.025);
+  }
+  const skipBloomPasses = rollingFrameMs > ADAPTIVE_FRAME_BUDGET_MS + 3.0 || bloomScale < 0.08;
+  return { rollingFrameMs, bloomScale, skipBloomPasses };
+}
 
 export interface VisualRenderState {
   mode: VisualShaderMode;
@@ -2431,6 +2474,7 @@ export class HolographicVisualEngine {
   private freqSweepAgitation = 0;
   private lastScatterNonce = 0;
   private chladniMorpher = new ChladniModeMorpher();
+  private adaptiveBloom: AdaptiveBloomState = createAdaptiveBloomState();
   private contextLost = false;
   private renderPaused = false;
 
@@ -3563,9 +3607,14 @@ export class HolographicVisualEngine {
     return entry;
   }
 
-  /** Cap internal GPU render width cleanly (max 1280px embedded, 1920px fullscreen) for silky 60fps. */
+  /** Cap WebGL2 DPR (1.5 desktop, 1.25 touch/mobile) & internal render width cleanly for silky 60fps. */
   private syncCanvasSize(isFullscreen: boolean): void {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const isTouchOrMobile =
+      typeof window !== 'undefined' &&
+      (window.innerWidth < 768 ||
+        (typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0) ||
+        Boolean(window.matchMedia?.('(pointer: coarse)').matches));
+    const dpr = computeEffectiveDpr(window.devicePixelRatio || 1, isTouchOrMobile);
     const rect = this.canvas.getBoundingClientRect();
     let w = Math.max(1, Math.floor(rect.width * dpr));
     let h = Math.max(1, Math.floor(rect.height * dpr));
@@ -3732,6 +3781,7 @@ export class HolographicVisualEngine {
     if (dtMs > 3 && dtMs < 100) {
       const instantHz = 1000 / dtMs;
       this.estimatedDisplayHz = this.estimatedDisplayHz * 0.92 + instantHz * 0.08;
+      this.adaptiveBloom = updateAdaptiveBloomState(this.adaptiveBloom, dtMs);
     }
 
     const state = this.stateProvider();
@@ -3792,11 +3842,13 @@ export class HolographicVisualEngine {
       this.freqSweepAgitation *= 0.90;
       if (this.freqSweepAgitation < 0.005) this.freqSweepAgitation = 0;
 
-      // Dual-FBO Optical Cross-Dissolve + Lightweight Quarter-Res Velvet Bloom Post-Pass
-      const post = this.ensurePostFx(this.canvas.width, this.canvas.height);
-      const allDark = !dissolve.isDissolving && dissolve.toKey === 'dark';
+      // Bypass Dual-FBO offscreen scene render pass whenever settled (no active mode cross-dissolve)
+      // to eliminate offscreen fill-rate & blit overhead; engage Dual-FBO + adaptive Velvet Bloom
+      // strictly during active optical cross-dissolves.
+      const useDualFbo = dissolve.isDissolving;
+      const post = useDualFbo ? this.ensurePostFx(this.canvas.width, this.canvas.height) : null;
 
-      if (allDark || !post) {
+      if (!useDualFbo || !post) {
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
         gl.viewport(0, 0, this.canvas.width, this.canvas.height);
         this.renderSingleScene(
@@ -3811,22 +3863,20 @@ export class HolographicVisualEngine {
           chladniMorph
         );
       } else {
-        // 1. Render incoming scene -> sceneB (and outgoing scene -> sceneA ONLY during cross-dissolve!)
+        // 1. Render outgoing scene -> sceneA and incoming scene -> sceneB during active cross-dissolve
         gl.viewport(0, 0, post.sceneB.width, post.sceneB.height);
-        if (dissolve.isDissolving) {
-          gl.bindFramebuffer(gl.FRAMEBUFFER, post.sceneA.fbo);
-          this.renderSingleScene(
-            gl,
-            dissolve.fromKey,
-            state,
-            shaderTime,
-            effectivePhase,
-            effectivePulse,
-            sim,
-            sandRes,
-            chladniMorph
-          );
-        }
+        gl.bindFramebuffer(gl.FRAMEBUFFER, post.sceneA.fbo);
+        this.renderSingleScene(
+          gl,
+          dissolve.fromKey,
+          state,
+          shaderTime,
+          effectivePhase,
+          effectivePulse,
+          sim,
+          sandRes,
+          chladniMorph
+        );
         gl.bindFramebuffer(gl.FRAMEBUFFER, post.sceneB.fbo);
         this.renderSingleScene(
           gl,
@@ -3840,48 +3890,44 @@ export class HolographicVisualEngine {
           chladniMorph
         );
 
-        // Adaptive Velvet Bloom strength: silky on desktop, gentler on mobile/high-DPR & Copper/Gold plate
+        // Adaptive Velvet Bloom strength: automatically dials down / skips passes if rolling frame > 22 ms
         const isMobileViewport = typeof window !== 'undefined' && window.innerWidth < 768;
-        const isHighDpr = typeof window !== 'undefined' && (window.devicePixelRatio || 1) >= 2;
-        const isCopperPlate =
-          !dissolve.isDissolving &&
-          dissolve.toKey === 'cymatic' &&
-          state.cymaticMedium === 'sand' &&
-          state.cymaticPlateFinish === 'copper-gold';
-        const bloomStrength = isCopperPlate
-          ? 0.08
-          : isMobileViewport || isHighDpr
-            ? 0.14
-            : 0.24;
+        const baseBloomStrength = isMobileViewport ? 0.14 : 0.22;
+        const bloomStrength = this.adaptiveBloom.skipBloomPasses
+          ? 0.0
+          : baseBloomStrength * this.adaptiveBloom.bloomScale;
 
-        // 2. Quarter-res Velvet Bloom Pass A (Highlight extract + horizontal 5-tap Gaussian)
         gl.disable(gl.BLEND);
         gl.bindVertexArray(this.vao);
-        gl.bindFramebuffer(gl.FRAMEBUFFER, post.bloomA.fbo);
-        gl.viewport(0, 0, post.bloomA.width, post.bloomA.height);
-        gl.useProgram(post.bloomHProgram);
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, post.sceneA.tex);
-        gl.uniform1i(post.bloomHUniforms.uSceneA, 0);
-        gl.activeTexture(gl.TEXTURE1);
-        gl.bindTexture(gl.TEXTURE_2D, post.sceneB.tex);
-        gl.uniform1i(post.bloomHUniforms.uSceneB, 1);
-        gl.uniform1f(post.bloomHUniforms.uDissolve, dissolve.blend01);
-        gl.uniform1i(post.bloomHUniforms.uIsDissolving, dissolve.isDissolving ? 1 : 0);
-        gl.uniform2f(post.bloomHUniforms.uTexel, 1.0 / post.bloomA.width, 1.0 / post.bloomA.height);
-        gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-        // 3. Quarter-res Velvet Bloom Pass B (Vertical 5-tap Gaussian)
-        gl.bindFramebuffer(gl.FRAMEBUFFER, post.bloomB.fbo);
-        gl.viewport(0, 0, post.bloomB.width, post.bloomB.height);
-        gl.useProgram(post.bloomVProgram);
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, post.bloomA.tex);
-        gl.uniform1i(post.bloomVUniforms.uBloomTex, 0);
-        gl.uniform2f(post.bloomVUniforms.uTexel, 1.0 / post.bloomB.width, 1.0 / post.bloomB.height);
-        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        if (bloomStrength > 0.01) {
+          // 2. Quarter-res Velvet Bloom Pass A (Highlight extract + horizontal 5-tap Gaussian)
+          gl.bindFramebuffer(gl.FRAMEBUFFER, post.bloomA.fbo);
+          gl.viewport(0, 0, post.bloomA.width, post.bloomA.height);
+          gl.useProgram(post.bloomHProgram);
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, post.sceneA.tex);
+          gl.uniform1i(post.bloomHUniforms.uSceneA, 0);
+          gl.activeTexture(gl.TEXTURE1);
+          gl.bindTexture(gl.TEXTURE_2D, post.sceneB.tex);
+          gl.uniform1i(post.bloomHUniforms.uSceneB, 1);
+          gl.uniform1f(post.bloomHUniforms.uDissolve, dissolve.blend01);
+          gl.uniform1i(post.bloomHUniforms.uIsDissolving, 1);
+          gl.uniform2f(post.bloomHUniforms.uTexel, 1.0 / post.bloomA.width, 1.0 / post.bloomA.height);
+          gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-        // 4. Final Optical Cross-Dissolve + Velvet Bloom Composite -> Screen Backbuffer
+          // 3. Quarter-res Velvet Bloom Pass B (Vertical 5-tap Gaussian)
+          gl.bindFramebuffer(gl.FRAMEBUFFER, post.bloomB.fbo);
+          gl.viewport(0, 0, post.bloomB.width, post.bloomB.height);
+          gl.useProgram(post.bloomVProgram);
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, post.bloomA.tex);
+          gl.uniform1i(post.bloomVUniforms.uBloomTex, 0);
+          gl.uniform2f(post.bloomVUniforms.uTexel, 1.0 / post.bloomB.width, 1.0 / post.bloomB.height);
+          gl.drawArrays(gl.TRIANGLES, 0, 3);
+        }
+
+        // 4. Final Optical Cross-Dissolve + Adaptive Velvet Bloom Composite -> Screen Backbuffer
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
         gl.viewport(0, 0, this.canvas.width, this.canvas.height);
         gl.useProgram(post.compositeProgram);
@@ -3895,7 +3941,7 @@ export class HolographicVisualEngine {
         gl.bindTexture(gl.TEXTURE_2D, post.bloomB.tex);
         gl.uniform1i(post.compositeUniforms.uBloomTex, 2);
         gl.uniform1f(post.compositeUniforms.uDissolve, dissolve.blend01);
-        gl.uniform1i(post.compositeUniforms.uIsDissolving, dissolve.isDissolving ? 1 : 0);
+        gl.uniform1i(post.compositeUniforms.uIsDissolving, 1);
         gl.uniform1f(post.compositeUniforms.uBloomStrength, bloomStrength);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
       }

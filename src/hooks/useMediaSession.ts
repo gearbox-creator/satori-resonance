@@ -12,6 +12,7 @@ interface UseMediaSessionOptions {
   onStop: () => void;
   onPreviousTrack?: () => void;
   onNextTrack?: () => void;
+  onEnsureAudioActive?: () => void;
 }
 
 export interface MediaSessionActionHandlers {
@@ -69,6 +70,7 @@ export function useMediaSession({
   onStop,
   onPreviousTrack,
   onNextTrack,
+  onEnsureAudioActive,
 }: UseMediaSessionOptions): void {
   useEffect(() => {
     if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
@@ -119,4 +121,23 @@ export function useMediaSession({
       onNextTrack,
     });
   }, [onPlay, onPause, onStop, onPreviousTrack, onNextTrack]);
+
+  // Keep Android Chrome / mobile background & lock-screen audio alive across visibility transitions
+  useEffect(() => {
+    if (!isPlaying || typeof document === 'undefined') return;
+    const handleVisibilityChange = () => {
+      if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+        try {
+          navigator.mediaSession.playbackState = 'playing';
+        } catch {
+          // ignore
+        }
+      }
+      onEnsureAudioActive?.();
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [isPlaying, onEnsureAudioActive]);
 }
