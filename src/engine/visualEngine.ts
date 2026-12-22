@@ -2477,6 +2477,7 @@ export class HolographicVisualEngine {
   private adaptiveBloom: AdaptiveBloomState = createAdaptiveBloomState();
   private contextLost = false;
   private renderPaused = false;
+  private hiddenAutoPaused = false;
 
   private rafId: number | null = null;
   private lastRafMs = 0;
@@ -2516,8 +2517,14 @@ export class HolographicVisualEngine {
 
   private handleVisibilityChange = () => {
     if (document.hidden) {
-      this.stopLoop();
-    } else if (!this.contextLost) {
+      if (!this.renderPaused) {
+        this.hiddenAutoPaused = true;
+        this.setPaused(true);
+      }
+    } else if (this.hiddenAutoPaused) {
+      this.hiddenAutoPaused = false;
+      this.setPaused(false);
+    } else if (!this.contextLost && !this.renderPaused) {
       this.startLoop();
     }
   };
@@ -3651,22 +3658,28 @@ export class HolographicVisualEngine {
   }
 
   /**
-   * Pause or resume the GPU render loop (0 fps during Bedside Sleep Blackout for maximum OLED battery savings).
+   * Pause or resume the GPU render loop (0 fps during Bedside Sleep Blackout or hidden/screen-off tab
+   * so the GPU never competes with Android Doze while audio plays in the background).
    */
   public setPaused(paused: boolean): void {
     const next = Boolean(paused);
+    if (typeof document === 'undefined' || !document.hidden) {
+      this.hiddenAutoPaused = false;
+    }
     if (this.renderPaused === next) return;
     this.renderPaused = next;
     if (next) {
       this.stopLoop();
-      if (this.gl && !this.gl.isContextLost()) {
-        this.gl.bindFramebuffer(this.gl.FRAMEBUFFER, null);
-        this.gl.viewport(0, 0, this.canvas.width, this.canvas.height);
-        this.gl.clearColor(0, 0, 0, 1);
-        this.gl.clear(this.gl.COLOR_BUFFER_BIT);
-      } else if (this.ctx2d) {
-        this.ctx2d.fillStyle = '#000000';
-        this.ctx2d.fillRect(0, 0, this.canvas.width, this.canvas.height);
+      if (typeof document === 'undefined' || !document.hidden) {
+        if (this.gl && !this.gl.isContextLost()) {
+          this.gl.bindFramebuffer(this.gl.FRAMEBUFFER, null);
+          this.gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+          this.gl.clearColor(0, 0, 0, 1);
+          this.gl.clear(this.gl.COLOR_BUFFER_BIT);
+        } else if (this.ctx2d) {
+          this.ctx2d.fillStyle = '#000000';
+          this.ctx2d.fillRect(0, 0, this.canvas.width, this.canvas.height);
+        }
       }
       this.emitDiagnostics(true);
     } else {

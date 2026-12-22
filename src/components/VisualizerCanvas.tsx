@@ -462,12 +462,27 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
     };
   }, []);
 
-  // Pause GPU loop to true 0 fps during Bedside Sleep Blackout & show 3-second fading wake hint
+  // Pause GPU loop to true 0 fps during Bedside Sleep Blackout OR when screen is locked / tab hidden
+  // (so WebGL2 never competes with Android Doze while background audio plays)
   useEffect(() => {
-    engineRef.current?.setPaused(Boolean(sleepBlackout));
+    const syncGpuPauseState = () => {
+      const engine = engineRef.current;
+      if (!engine) return;
+      if (typeof document !== 'undefined' && document.hidden) {
+        engine.setPaused(true);
+      } else {
+        engine.setPaused(Boolean(sleepBlackout));
+      }
+    };
+
+    syncGpuPauseState();
+    document.addEventListener('visibilitychange', syncGpuPauseState);
+
     if (!sleepBlackout) {
       setBlackoutHintVisible(false);
-      return;
+      return () => {
+        document.removeEventListener('visibilitychange', syncGpuPauseState);
+      };
     }
     setBlackoutHintVisible(true);
     const timer = window.setTimeout(() => setBlackoutHintVisible(false), 3000);
@@ -478,6 +493,7 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => {
+      document.removeEventListener('visibilitychange', syncGpuPauseState);
       window.clearTimeout(timer);
       window.removeEventListener('keydown', onKeyDown);
     };

@@ -137,37 +137,66 @@ export const SILENCE_TRIM_MAX_LEAD_SEC = 2.5;
 export const SILENCE_TRIM_MAX_TAIL_SEC = 5.0;
 const MAX_CACHED_R2_BUFFERS = 6;
 
+export interface OutputBridgeResult {
+  usedBridge: boolean;
+  fallbackToDestination: () => void;
+}
+
 /**
- * Generates a tiny, valid 16-bit mono PCM silent WAV file in memory for the independent
- * Android Chrome background/screen-off `<audio>` keep-alive element (never routed through
- * MediaElementAudioSourceNode so it cannot introduce clock-drift crackling).
+ * Pure helper that routes a post-limiter master AudioNode into a live MediaStreamAudioDestinationNode
+ * backed by a persistent `<audio playsInline>` element (preventing Android Chrome from throttling or
+ * suspending background/screen-off audio as "idle"), disconnecting direct `ctx.destination` while the
+ * bridge is active to prevent double-playback, and falling back cleanly to `ctx.destination` on error.
  */
-export function createSilentWavBytes(durationSec = 1.0, sampleRate = 8000): Uint8Array<ArrayBuffer> {
-  const safeRate = Math.max(8000, Math.min(48000, Math.round(sampleRate)));
-  const numSamples = Math.max(800, Math.round(Math.max(0.1, durationSec) * safeRate));
-  const dataBytes = numSamples * 2; // 16-bit mono PCM
-  const buf = new ArrayBuffer(44 + dataBytes);
-  const view = new DataView(buf);
-  const writeAscii = (offset: number, text: string) => {
-    for (let i = 0; i < text.length; i++) {
-      view.setUint8(offset + i, text.charCodeAt(i));
+export function routeMasterBusToOutputBridge(
+  sourceNode: AudioNode,
+  directDestination: AudioNode,
+  bridgeDest: AudioNode | null,
+  bridgeAudio: Pick<HTMLAudioElement, 'play' | 'pause' | 'muted' | 'volume'> | null,
+  onFallback?: () => void
+): OutputBridgeResult {
+  let activeOnBridge = false;
+
+  const fallbackToDestination = () => {
+    if (activeOnBridge && bridgeDest) {
+      try {
+        sourceNode.disconnect(bridgeDest);
+      } catch {
+        // already disconnected
+      }
+      activeOnBridge = false;
     }
+    try {
+      sourceNode.connect(directDestination);
+    } catch {
+      // ignore
+    }
+    onFallback?.();
   };
-  writeAscii(0, 'RIFF');
-  view.setUint32(4, 36 + dataBytes, true);
-  writeAscii(8, 'WAVE');
-  writeAscii(12, 'fmt ');
-  view.setUint32(16, 16, true);       // PCM chunk size
-  view.setUint16(20, 1, true);        // PCM format
-  view.setUint16(22, 1, true);        // 1 channel (mono)
-  view.setUint32(24, safeRate, true);
-  view.setUint32(28, safeRate * 2, true);
-  view.setUint16(32, 2, true);        // block align
-  view.setUint16(34, 16, true);       // bits per sample
-  writeAscii(36, 'data');
-  view.setUint32(40, dataBytes, true);
-  // PCM sample bytes default to 0 (true digital silence)
-  return new Uint8Array(buf);
+
+  if (!bridgeDest || !bridgeAudio) {
+    sourceNode.connect(directDestination);
+    return { usedBridge: false, fallbackToDestination };
+  }
+
+  try {
+    sourceNode.connect(bridgeDest);
+    activeOnBridge = true;
+    bridgeAudio.muted = false;
+    bridgeAudio.volume = 1.0;
+    const playResult = bridgeAudio.play();
+    if (playResult && typeof playResult.catch === 'function') {
+      void playResult.catch(() => {
+        if (activeOnBridge) {
+          fallbackToDestination();
+        }
+      });
+    }
+    return { usedBridge: true, fallbackToDestination };
+  } catch {
+    fallbackToDestination();
+    return { usedBridge: false, fallbackToDestination };
+  }
 }
 
 /**
@@ -1861,60 +1890,56 @@ export class ResonantAudioEngine {
   private movementOffsetSec = 0;
 
   private contextInterruptListenerBound = false;
-  private bgKeepAliveAudio: HTMLAudioElement | null = null;
-  private bgKeepAliveUrl: string | null = null;
+  private mediaStreamDest: MediaStreamAudioDestinationNode | null = null;
+  private bridgeAudio: HTMLAudioElement | null = null;
+  private bridgeActive = false;
+  private outputTailNode: AudioNode | null = null;
+  private activeBridgeFallback: (() => void) | null = null;
 
   /**
-   * Independent tiny silent looped <audio> element backed by an in-memory WAV Blob URL.
-   * NEVER routed into MediaElementAudioSourceNode, so it prevents Android Chrome from
-   * suspending AudioContext on background/screen-off without causing clock-drift crackling.
+   * Persistent MediaStreamAudioDestinationNode -> `<audio playsInline>` live output bridge.
+   * Routes real post-limiter Web Audio through a live MediaStream on the `<audio>` element so
+   * Android Chrome maintains the foreground media service when the screen locks (zero throttling,
+   * zero 5-second cutoff, zero MediaElementAudioSourceNode input clock-drift crackling).
    */
-  private ensureBgKeepAliveAudio(): HTMLAudioElement | null {
-    if (this.bgKeepAliveAudio) return this.bgKeepAliveAudio;
-    if (typeof window === 'undefined' || typeof Audio === 'undefined' || typeof URL === 'undefined') {
+  private ensureMediaStreamBridge(ctx: AudioContext): {
+    dest: MediaStreamAudioDestinationNode;
+    audio: HTMLAudioElement;
+  } | null {
+    if (
+      typeof ctx.createMediaStreamDestination !== 'function' ||
+      typeof window === 'undefined' ||
+      typeof Audio === 'undefined'
+    ) {
       return null;
     }
     try {
-      const wavBytes = createSilentWavBytes(1.0, 8000);
-      const blob = new Blob([wavBytes], { type: 'audio/wav' });
-      const url = URL.createObjectURL(blob);
-      const audio = new Audio(url);
-      audio.loop = true;
-      audio.preload = 'auto';
-      audio.muted = false;
-      audio.volume = 1.0;
-      audio.setAttribute('playsinline', '');
-      this.bgKeepAliveUrl = url;
-      this.bgKeepAliveAudio = audio;
-      return audio;
-    } catch {
-      return null;
-    }
-  }
-
-  private startBgKeepAlive(): void {
-    const audio = this.ensureBgKeepAliveAudio();
-    if (!audio) return;
-    try {
-      audio.loop = true;
-      audio.muted = false;
-      audio.volume = 1.0;
-      if (audio.paused) {
-        const p = audio.play();
-        if (p && typeof p.catch === 'function') {
-          void p.catch(() => {});
-        }
+      if (!this.mediaStreamDest) {
+        this.mediaStreamDest = ctx.createMediaStreamDestination();
       }
+      if (!this.bridgeAudio) {
+        const audio = new Audio();
+        audio.preload = 'auto';
+        audio.muted = false;
+        audio.volume = 1.0;
+        audio.setAttribute('playsinline', '');
+        audio.setAttribute('webkit-playsinline', '');
+        audio.srcObject = this.mediaStreamDest.stream;
+        this.bridgeAudio = audio;
+      } else if (this.bridgeAudio.srcObject !== this.mediaStreamDest.stream) {
+        this.bridgeAudio.srcObject = this.mediaStreamDest.stream;
+      }
+      return { dest: this.mediaStreamDest, audio: this.bridgeAudio };
     } catch {
-      // ignore autoplay blocks before user gesture
+      return null;
     }
   }
 
-  private pauseBgKeepAlive(): void {
-    if (!this.bgKeepAliveAudio) return;
+  private pauseOutputBridge(): void {
+    if (!this.bridgeAudio) return;
     try {
-      if (!this.bgKeepAliveAudio.paused) {
-        this.bgKeepAliveAudio.pause();
+      if (!this.bridgeAudio.paused) {
+        this.bridgeAudio.pause();
       }
     } catch {
       // ignore
@@ -1922,21 +1947,40 @@ export class ResonantAudioEngine {
   }
 
   /**
-   * Keeps Web Audio running across Android Chrome backgrounding, screen-off, and tab transitions.
+   * Keeps Web Audio + live MediaStream `<audio>` output bridge running across Android Chrome
+   * backgrounding, screen-off, and tab visibility transitions.
    */
   public ensureBackgroundPlayback(): void {
     if (!this.isPlaying) return;
     if (this.ctx && this.ctx.state !== 'running') {
       void this.ctx.resume().catch(() => {});
     }
-    this.startBgKeepAlive();
+    if (this.bridgeActive && this.bridgeAudio && this.bridgeAudio.paused) {
+      try {
+        const p = this.bridgeAudio.play();
+        if (p && typeof p.catch === 'function') {
+          void p.catch(() => {
+            this.activeBridgeFallback?.();
+          });
+        }
+      } catch {
+        this.activeBridgeFallback?.();
+      }
+    }
+    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+      try {
+        navigator.mediaSession.playbackState = 'playing';
+      } catch {
+        // ignore
+      }
+    }
   }
 
-  public getBackgroundKeepAliveState(): { created: boolean; hasBlobUrl: boolean; paused: boolean } {
+  public getOutputBridgeState(): { created: boolean; active: boolean; paused: boolean } {
     return {
-      created: Boolean(this.bgKeepAliveAudio),
-      hasBlobUrl: Boolean(this.bgKeepAliveUrl),
-      paused: this.bgKeepAliveAudio ? this.bgKeepAliveAudio.paused : true,
+      created: Boolean(this.bridgeAudio && this.mediaStreamDest),
+      active: this.bridgeActive,
+      paused: this.bridgeAudio ? this.bridgeAudio.paused : true,
     };
   }
 
@@ -2884,7 +2928,7 @@ export class ResonantAudioEngine {
     this.secondaryHandles.clear();
     stopSafe(this.isoLfo);
 
-    for (const node of [this.carrierReverbSend, this.carrierOrbitTap]) {
+    for (const node of [this.carrierReverbSend, this.carrierOrbitTap, this.outputTailNode]) {
       try {
         node?.disconnect();
       } catch {
@@ -2908,6 +2952,9 @@ export class ResonantAudioEngine {
     this.carrierOrbitTap = null;
     this.entrainmentGain = null;
     this.ambientGain = null;
+    this.outputTailNode = null;
+    this.bridgeActive = false;
+    this.activeBridgeFallback = null;
     this.groundingActive = false;
     this.lastBreathPhaseIdx = -1;
   }
@@ -3148,15 +3195,35 @@ export class ResonantAudioEngine {
     this.activeConfig = { ...config, entrainmentCurve: { ...config.entrainmentCurve } };
     this.onEndedCallback = onEnded ?? null;
 
-    // Kick off the independent silent looped <audio> keep-alive synchronously inside the user gesture
-    // so Android Chrome keeps AudioContext running when the tab is backgrounded or screen locks.
-    this.startBgKeepAlive();
-
     const ctx = this.ensureContext();
+
+    // Prepare & unlock the live MediaStreamAudioDestinationNode `<audio playsInline>` output bridge
+    // synchronously inside the user gesture before awaiting ctx.resume().
+    const bridge = this.ensureMediaStreamBridge(ctx);
+    let gesturePlayPromise: Promise<boolean> | null = null;
+    if (bridge) {
+      try {
+        bridge.audio.muted = false;
+        bridge.audio.volume = 1.0;
+        const maybePromise = bridge.audio.play();
+        if (maybePromise && typeof maybePromise.then === 'function') {
+          gesturePlayPromise = maybePromise.then(
+            () => true,
+            () => false
+          );
+        }
+      } catch {
+        gesturePlayPromise = Promise.resolve(false);
+      }
+    }
+
     if (ctx.state !== 'running') {
       await ctx.resume();
     }
-    if (seq !== this.startSeq) return;
+    if (seq !== this.startSeq) {
+      if (!this.isPlaying) this.pauseOutputBridge();
+      return;
+    }
     const resolvedCursor = resolveSuiteResumeCursor(
       {
         trackId: this.activeSuiteTrackId,
@@ -3210,7 +3277,54 @@ export class ResonantAudioEngine {
     masterGain.connect(dcBlocker);
     dcBlocker.connect(limiter);
     limiter.connect(analyser);
-    analyser.connect(ctx.destination);
+    this.outputTailNode = analyser;
+
+    // Route post-limiter master bus through live MediaStreamAudioDestinationNode -> `<audio playsInline>`
+    // (disconnecting direct ctx.destination so there is zero double-playback) with clean fallback.
+    const bridgeAudioProxy = bridge
+      ? {
+          get muted() {
+            return bridge.audio.muted;
+          },
+          set muted(v: boolean) {
+            bridge.audio.muted = v;
+          },
+          get volume() {
+            return bridge.audio.volume;
+          },
+          set volume(v: number) {
+            bridge.audio.volume = v;
+          },
+          play: () =>
+            gesturePlayPromise
+              ? gesturePlayPromise.then((ok) => {
+                  if (!ok) throw new Error('Bridge play rejected');
+                  if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+                    try {
+                      navigator.mediaSession.playbackState = 'playing';
+                    } catch {
+                      // ignore
+                    }
+                  }
+                })
+              : bridge.audio.play(),
+          pause: () => bridge.audio.pause(),
+        }
+      : null;
+
+    const routed = routeMasterBusToOutputBridge(
+      analyser,
+      ctx.destination,
+      bridge?.dest ?? null,
+      bridgeAudioProxy,
+      () => {
+        if (seq === this.startSeq) {
+          this.bridgeActive = false;
+        }
+      }
+    );
+    this.bridgeActive = routed.usedBridge;
+    this.activeBridgeFallback = routed.fallbackToDestination;
     this.masterGain = masterGain;
 
     // Shared Studio Master Ambience FX Bus (6s Cathedral Reverb + Shimmer Ping-Pong Delay + Mastering Warmth)
@@ -3567,7 +3681,7 @@ export class ResonantAudioEngine {
   }
 
   public stop(resetOffset = true): void {
-    this.pauseBgKeepAlive();
+    this.pauseOutputBridge();
     if (this.ctx && this.masterGain && this.isPlaying) {
       const now = this.ctx.currentTime;
       try {
