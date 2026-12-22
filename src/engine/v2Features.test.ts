@@ -13,8 +13,12 @@ import {
 } from '../data/presets';
 import { bindMediaSessionHandlers } from '../hooks/useMediaSession';
 import {
+  BACKGROUND_BYPASS_RAMP_SEC,
+  BACKGROUND_TICK_INTERVAL_MS,
   DC_BLOCKER_HZ,
+  FOREGROUND_TICK_INTERVAL_MS,
   KEEP_ALIVE_DURATION_SEC,
+  KEEP_ALIVE_FREQ_HZ,
   KEEP_ALIVE_PEAK_LSB,
   KEEP_ALIVE_SAMPLE_RATE,
   MASTER_LIMITER_THRESHOLD_DB,
@@ -1037,8 +1041,25 @@ describe('Satori Resonance v2.3 — Field-Test Polish Pass', () => {
     expect(maxAbs).toBeLessThanOrEqual(10);
     expect(nonZeroCount).toBeGreaterThan(expectedSamples * 0.5);
 
-    // Seamless loop boundary: first sample starts at 0
+    // Seamless loop boundary: exact integer cycles (22 Hz * 10s = 220 cycles), starting and ending at 0
+    expect(Number.isInteger(KEEP_ALIVE_FREQ_HZ * KEEP_ALIVE_DURATION_SEC)).toBe(true);
     expect(view.getInt16(44, true)).toBe(0);
+    expect(view.getInt16(44 + (expectedSamples - 1) * 2, true)).toBe(0);
+
+    // Low-CPU screen-off background mode constants & toggle
+    expect(BACKGROUND_BYPASS_RAMP_SEC).toBe(0.05);
+    expect(FOREGROUND_TICK_INTERVAL_MS).toBe(50);
+    expect(BACKGROUND_TICK_INTERVAL_MS).toBe(1000);
+    const bgEngine = new ResonantAudioEngine();
+    const bypassCalls: boolean[] = [];
+    (bgEngine as unknown as { fxBus: { setLowPowerBypass: (b: boolean) => void } }).fxBus = {
+      setLowPowerBypass: (b: boolean) => bypassCalls.push(b),
+    };
+    bgEngine.setBackgroundMode(true);
+    expect(bgEngine.isBackgroundMode()).toBe(true);
+    bgEngine.setBackgroundMode(false);
+    expect(bgEngine.isBackgroundMode()).toBe(false);
+    expect(bypassCalls).toEqual([true, false]);
 
     // Direct ctx.destination routing (zero WebRTC MediaStreamAudioDestinationNode jitter)
     const connected: unknown[] = [];

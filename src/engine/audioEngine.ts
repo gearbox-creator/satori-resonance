@@ -139,6 +139,9 @@ export const KEEP_ALIVE_DURATION_SEC = 10.0;
 export const KEEP_ALIVE_SAMPLE_RATE = 8000;
 export const KEEP_ALIVE_FREQ_HZ = 22;
 export const KEEP_ALIVE_PEAK_LSB = 3; // ~ -80 dBFS (3 / 32767): inaudible to humans, non-zero to Android Chrome's silence watchdog
+export const FOREGROUND_TICK_INTERVAL_MS = 50;
+export const BACKGROUND_TICK_INTERVAL_MS = 1000;
+export const BACKGROUND_BYPASS_RAMP_SEC = 0.05;
 const MAX_CACHED_R2_BUFFERS = 6;
 
 /**
@@ -568,6 +571,8 @@ interface MasterAmbienceBus {
   dryInput: GainNode;
   wetSend: GainNode;
   shimmerSend: GainNode;
+  setLowPowerBypass: (bypass: boolean) => void;
+  isLowPowerBypassed: () => boolean;
 }
 
 /**
@@ -656,7 +661,107 @@ function buildMasterAmbienceBus(
   delayReturn.connect(lowShelf);
   delayReturn.connect(wetSend); // shimmer trails dissolve into the 6s cathedral
 
-  return { dryInput, wetSend, shimmerSend };
+  let lowPowerBypassed = false;
+  let convolverConnected = true;
+  let bypassSeq = 0;
+  let disconnectTimer: number | null = null;
+
+  const setLowPowerBypass = (bypass: boolean) => {
+    const next = Boolean(bypass);
+    if (lowPowerBypassed === next) return;
+    lowPowerBypassed = next;
+    const mySeq = ++bypassSeq;
+    if (disconnectTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(disconnectTimer);
+      disconnectTimer = null;
+    }
+
+    const now = ctx.currentTime;
+    const rampEnd = now + BACKGROUND_BYPASS_RAMP_SEC;
+
+    if (next) {
+      // Smooth 50ms click-free fade-out of heavy 6s cathedral ConvolverNode & shimmer delay sends
+      try {
+        wetSend.gain.cancelScheduledValues(now);
+        wetSend.gain.setValueAtTime(Math.max(0.0001, wetSend.gain.value || 1.0), now);
+        wetSend.gain.linearRampToValueAtTime(0.0001, rampEnd);
+
+        reverbReturn.gain.cancelScheduledValues(now);
+        reverbReturn.gain.setValueAtTime(Math.max(0.0001, reverbReturn.gain.value || 0.46), now);
+        reverbReturn.gain.linearRampToValueAtTime(0.0001, rampEnd);
+
+        shimmerSend.gain.cancelScheduledValues(now);
+        shimmerSend.gain.setValueAtTime(Math.max(0.0001, shimmerSend.gain.value || 1.0), now);
+        shimmerSend.gain.linearRampToValueAtTime(0.0001, rampEnd);
+
+        delayReturn.gain.cancelScheduledValues(now);
+        delayReturn.gain.setValueAtTime(Math.max(0.0001, delayReturn.gain.value || 0.22), now);
+        delayReturn.gain.linearRampToValueAtTime(0.0001, rampEnd);
+      } catch {
+        // ignore
+      }
+
+      // Disconnect ConvolverNode after the 50ms ramp finishes so Chromium skips FFT convolution on efficiency cores
+      const disconnectHeavyDsp = () => {
+        if (mySeq !== bypassSeq || !lowPowerBypassed || !convolverConnected) return;
+        try {
+          reverbHp.disconnect(convolver);
+        } catch {
+          // ignore
+        }
+        try {
+          convolver.disconnect(reverbReturn);
+        } catch {
+          // ignore
+        }
+        convolverConnected = false;
+      };
+
+      if (typeof window !== 'undefined') {
+        disconnectTimer = window.setTimeout(disconnectHeavyDsp, Math.round(BACKGROUND_BYPASS_RAMP_SEC * 1000) + 15);
+      } else {
+        disconnectHeavyDsp();
+      }
+    } else {
+      // Reconnect ConvolverNode & smoothly ramp reverb/shimmer back over 50ms
+      if (!convolverConnected) {
+        try {
+          reverbHp.connect(convolver);
+          convolver.connect(reverbReturn);
+          convolverConnected = true;
+        } catch {
+          // ignore
+        }
+      }
+      try {
+        wetSend.gain.cancelScheduledValues(now);
+        wetSend.gain.setValueAtTime(Math.max(0.0001, wetSend.gain.value || 0.0001), now);
+        wetSend.gain.linearRampToValueAtTime(1.0, rampEnd);
+
+        reverbReturn.gain.cancelScheduledValues(now);
+        reverbReturn.gain.setValueAtTime(Math.max(0.0001, reverbReturn.gain.value || 0.0001), now);
+        reverbReturn.gain.linearRampToValueAtTime(0.46, rampEnd);
+
+        shimmerSend.gain.cancelScheduledValues(now);
+        shimmerSend.gain.setValueAtTime(Math.max(0.0001, shimmerSend.gain.value || 0.0001), now);
+        shimmerSend.gain.linearRampToValueAtTime(1.0, rampEnd);
+
+        delayReturn.gain.cancelScheduledValues(now);
+        delayReturn.gain.setValueAtTime(Math.max(0.0001, delayReturn.gain.value || 0.0001), now);
+        delayReturn.gain.linearRampToValueAtTime(0.22, rampEnd);
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  return {
+    dryInput,
+    wetSend,
+    shimmerSend,
+    setLowPowerBypass,
+    isLowPowerBypassed: () => lowPowerBypassed,
+  };
 }
 
 // ============================================================================
@@ -1888,6 +1993,8 @@ export class ResonantAudioEngine {
   private movementOffsetSec = 0;
 
   private contextInterruptListenerBound = false;
+  private backgroundMode = false;
+  private lastAutomationCtxTime = 0;
   private keepAliveAudio: HTMLAudioElement | null = null;
   private keepAliveUrl: string | null = null;
   private outputTailNode: AudioNode | null = null;
@@ -1970,6 +2077,42 @@ export class ResonantAudioEngine {
     }
   }
 
+  private scheduleAutomationTimer(): void {
+    if (typeof window === 'undefined') return;
+    if (this.tickTimer !== null) {
+      window.clearInterval(this.tickTimer);
+      this.tickTimer = null;
+    }
+    if (!this.isPlaying) return;
+    const intervalMs = this.backgroundMode
+      ? BACKGROUND_TICK_INTERVAL_MS
+      : FOREGROUND_TICK_INTERVAL_MS;
+    this.tickTimer = window.setInterval(() => this.updateAutomationTick(), intervalMs);
+  }
+
+  /**
+   * Low-CPU screen-off / background audio mode for Android efficiency cores:
+   * - When hidden: smoothly bypasses/disconnects the 6s cathedral ConvolverNode (50ms ramp),
+   *   skips FFT AnalyserNode reads, and throttles the session automation timer to 1000ms.
+   * - When visible: smoothly restores full cathedral reverb, live FFT telemetry, and 50ms control rate.
+   */
+  public setBackgroundMode(isHidden: boolean): void {
+    const next = Boolean(isHidden);
+    const changed = this.backgroundMode !== next;
+    this.backgroundMode = next;
+    this.fxBus?.setLowPowerBypass(next);
+    if (changed && this.isPlaying) {
+      this.scheduleAutomationTimer();
+    }
+    if (this.isPlaying) {
+      this.ensureBackgroundPlayback();
+    }
+  }
+
+  public isBackgroundMode(): boolean {
+    return this.backgroundMode;
+  }
+
   public getKeepAliveState(): { created: boolean; hasBlobUrl: boolean; paused: boolean } {
     return {
       created: Boolean(this.keepAliveAudio),
@@ -2001,10 +2144,9 @@ export class ResonantAudioEngine {
         }
       };
       if (typeof document !== 'undefined') {
+        this.backgroundMode = Boolean(document.hidden);
         document.addEventListener('visibilitychange', () => {
-          if (this.isPlaying) {
-            this.ensureBackgroundPlayback();
-          }
+          this.setBackgroundMode(document.hidden);
         });
       }
     }
@@ -2197,7 +2339,7 @@ export class ResonantAudioEngine {
   } {
     const pos = this.activeAmbientHandle?.getPlaybackPosition?.() ?? null;
     let ambientRms = 0;
-    if (this.isPlaying && this.ambientAnalyser) {
+    if (this.isPlaying && this.ambientAnalyser && !this.backgroundMode) {
       const timeData = new Uint8Array(this.ambientAnalyser.fftSize);
       this.ambientAnalyser.getByteTimeDomainData(timeData);
       let sumSq = 0;
@@ -3258,6 +3400,9 @@ export class ResonantAudioEngine {
 
     // Shared Studio Master Ambience FX Bus (6s Cathedral Reverb + Shimmer Ping-Pong Delay + Mastering Warmth)
     const fxBus = buildMasterAmbienceBus(ctx, masterGain, now);
+    if (this.backgroundMode) {
+      fxBus.setLowPowerBypass(true);
+    }
     this.fxBus = fxBus;
 
     const carrierGain = ctx.createGain();
@@ -3393,13 +3538,16 @@ export class ResonantAudioEngine {
     this.syncSecondaryLayersLive(config.secondaryLayers, audibleCarrierHz);
 
     this.isPlaying = true;
-    this.tickTimer = window.setInterval(() => this.updateAutomationTick(), 50);
+    this.lastAutomationCtxTime = ctx.currentTime;
+    this.scheduleAutomationTimer();
   }
 
   private updateAutomationTick(): void {
     if (!this.isPlaying || !this.ctx || !this.activeConfig) return;
 
     const now = this.ctx.currentTime;
+    const tickDt = Math.max(0.01, Math.min(2.0, now - this.lastAutomationCtxTime));
+    this.lastAutomationCtxTime = now;
     const elapsed = this.elapsedOffsetSec + (now - this.playStartCtxTime);
     const dur = Math.max(1, this.activeConfig.durationSec);
 
@@ -3480,10 +3628,10 @@ export class ResonantAudioEngine {
       this.isoLfo.frequency.setTargetAtTime(Math.max(0.5, modHz), now, 0.08);
     }
 
-    // 3D HRTF Spatial Audio Orbit smooth 360° motion (20 Hz control rate)
+    // 3D HRTF Spatial Audio Orbit smooth 360° motion (scales cleanly across 50ms foreground / 1000ms background ticks)
     if (this.orbitPanner && this.activeConfig.spatialOrbitEnabled) {
       const omega = this.getOrbitAngularVelocity(this.activeConfig.spatialOrbitSpeed);
-      this.orbitAngleRad = (this.orbitAngleRad + omega * 0.05) % (Math.PI * 2);
+      this.orbitAngleRad = (this.orbitAngleRad + omega * tickDt) % (Math.PI * 2);
       const radius = 2.4;
       const x = Math.sin(this.orbitAngleRad) * radius;
       const y = Math.sin(this.orbitAngleRad * 0.5) * 0.3;
@@ -3660,7 +3808,7 @@ export class ResonantAudioEngine {
     let trebleEnergy = 0;
     let musicRippleSample = 0;
 
-    if (this.isPlaying && this.analyser) {
+    if (this.isPlaying && this.analyser && !this.backgroundMode) {
       this.analyser.getByteFrequencyData(this.freqBins);
       const len = this.freqBins.length;
       let sum = 0, bass = 0, mid = 0, treble = 0;

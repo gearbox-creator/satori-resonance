@@ -240,14 +240,16 @@ export function App() {
     });
   }, [config, isMuted]);
 
-  // Telemetry poll (5 Hz) + Mindful Minutes accumulator
+  // Telemetry poll (5 Hz while visible; paused completely when screen is locked / tab hidden)
+  // + Mindful Minutes accumulator
   useEffect(() => {
     let lastStamp = performance.now();
     let persistCounter = 0;
+    let pollId: number | null = null;
 
-    const id = window.setInterval(() => {
+    const pollOnce = () => {
       const now = performance.now();
-      const dtSec = Math.min(1, (now - lastStamp) / 1000);
+      const dtSec = Math.min(2, (now - lastStamp) / 1000);
       lastStamp = now;
 
       const t = sharedAudioEngine.getPlaybackTelemetry(config);
@@ -278,10 +280,42 @@ export function App() {
           }
         }
       }
-    }, 200);
+    };
+
+    const startPolling = () => {
+      if (pollId !== null) return;
+      lastStamp = performance.now();
+      pollId = window.setInterval(pollOnce, 200);
+    };
+
+    const stopPolling = () => {
+      if (pollId !== null) {
+        window.clearInterval(pollId);
+        pollId = null;
+      }
+    };
+
+    const handleVisibility = () => {
+      if (document.hidden) {
+        stopPolling();
+        sharedAudioEngine.setBackgroundMode(true);
+      } else {
+        sharedAudioEngine.setBackgroundMode(false);
+        pollOnce();
+        startPolling();
+      }
+    };
+
+    if (!document.hidden) {
+      startPolling();
+    } else {
+      sharedAudioEngine.setBackgroundMode(true);
+    }
+    document.addEventListener('visibilitychange', handleVisibility);
 
     return () => {
-      window.clearInterval(id);
+      stopPolling();
+      document.removeEventListener('visibilitychange', handleVisibility);
       try {
         localStorage.setItem(MINDFUL_SECONDS_KEY, String(Math.floor(mindfulAccRef.current)));
       } catch {
@@ -961,7 +995,7 @@ export function App() {
           <span className="inline-flex flex-wrap items-center gap-1.5">
             <span>Satori Resonance</span>
             <span className="rounded bg-slate-800/80 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
-              v2.3.2
+              v2.3.3
             </span>
             <span>· Resonant Frequency Audio &amp; Holographic Visual Studio</span>
           </span>
