@@ -14,6 +14,9 @@ import {
 import { bindMediaSessionHandlers } from '../hooks/useMediaSession';
 import {
   DC_BLOCKER_HZ,
+  KEEP_ALIVE_DURATION_SEC,
+  KEEP_ALIVE_PEAK_LSB,
+  KEEP_ALIVE_SAMPLE_RATE,
   MASTER_LIMITER_THRESHOLD_DB,
   MAX_FX_FEEDBACK,
   R2_SUITE_CROSSFADE_SEC,
@@ -21,10 +24,11 @@ import {
   SILENCE_TRIM_THRESHOLD_DB,
   computeCarrierMasterGain,
   computeGaplessTransitionTiming,
+  connectMasterToDestination,
+  createKeepAliveWavBytes,
   detectDecodedSilenceBounds,
   resolveEffectiveCarrierHz,
   resolveSuiteResumeCursor,
-  routeMasterBusToOutputBridge,
 } from './audioEngine';
 import {
   LAX_DEFAULT_MP3_SAMPLE_RATE,
@@ -1010,69 +1014,43 @@ describe('Satori Resonance v2.3 — Field-Test Polish Pass', () => {
     expect(timing.nextEndCtxTime).toBeCloseTo(520.0, 5);
   });
 
-  it('routes post-limiter master output through MediaStreamAudioDestinationNode with zero double-playback and clean ctx.destination fallback', async () => {
-    const makeFakeSource = () => {
-      const connected = new Set<unknown>();
-      return {
-        connected,
-        node: {
-          connect(dest: unknown) {
-            connected.add(dest);
-            return dest;
-          },
-          disconnect(dest?: unknown) {
-            if (dest === undefined) connected.clear();
-            else connected.delete(dest);
-          },
-        } as unknown as AudioNode,
-      };
-    };
+  it('generates a 10s non-zero inaudible (-80 dBFS, ±3 LSB) PCM keep-alive WAV and routes master directly to ctx.destination', () => {
+    const wav = createKeepAliveWavBytes();
+    const expectedSamples = KEEP_ALIVE_DURATION_SEC * KEEP_ALIVE_SAMPLE_RATE;
+    expect(wav.byteLength).toBe(44 + expectedSamples * 2);
 
-    const directDest = { id: 'ctx.destination' } as unknown as AudioNode;
-    const bridgeDest = { id: 'mediaStreamDest' } as unknown as AudioNode;
+    const header = String.fromCharCode(wav[0], wav[1], wav[2], wav[3], wav[8], wav[9], wav[10], wav[11]);
+    expect(header).toBe('RIFFWAVE');
 
-    // 1. Healthy bridge: connects ONLY to MediaStreamAudioDestinationNode (NOT ctx.destination -> zero double-playback!)
-    const srcOk = makeFakeSource();
-    let playCalled = 0;
-    const audioOk = {
-      muted: true,
-      volume: 0,
-      play: () => {
-        playCalled++;
-        return Promise.resolve();
+    // Inspect signed 16-bit little-endian PCM samples: must be non-zero yet bounded within ±10 LSB
+    const view = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
+    let maxAbs = 0;
+    let nonZeroCount = 0;
+    for (let i = 0; i < expectedSamples; i++) {
+      const sample = view.getInt16(44 + i * 2, true);
+      const absVal = Math.abs(sample);
+      if (absVal > maxAbs) maxAbs = absVal;
+      if (absVal > 0) nonZeroCount++;
+    }
+    expect(maxAbs).toBe(KEEP_ALIVE_PEAK_LSB);
+    expect(maxAbs).toBeGreaterThan(0);
+    expect(maxAbs).toBeLessThanOrEqual(10);
+    expect(nonZeroCount).toBeGreaterThan(expectedSamples * 0.5);
+
+    // Seamless loop boundary: first sample starts at 0
+    expect(view.getInt16(44, true)).toBe(0);
+
+    // Direct ctx.destination routing (zero WebRTC MediaStreamAudioDestinationNode jitter)
+    const connected: unknown[] = [];
+    const fakeSource = {
+      connect(dest: unknown) {
+        connected.push(dest);
+        return dest;
       },
-      pause: () => {},
-    };
-    const resOk = routeMasterBusToOutputBridge(srcOk.node, directDest, bridgeDest, audioOk);
-    expect(resOk.usedBridge).toBe(true);
-    expect(playCalled).toBe(1);
-    expect(audioOk.muted).toBe(false);
-    expect(audioOk.volume).toBe(1.0);
-    expect(srcOk.connected.has(bridgeDest)).toBe(true);
-    expect(srcOk.connected.has(directDest)).toBe(false);
-
-    // 2. Rejected bridgeAudio.play(): disconnects bridgeDest and falls back cleanly to ctx.destination
-    const srcReject = makeFakeSource();
-    let fallbackCount = 0;
-    const audioReject = {
-      muted: false,
-      volume: 1,
-      play: () => Promise.reject(new Error('NotAllowedError')),
-      pause: () => {},
-    };
-    routeMasterBusToOutputBridge(srcReject.node, directDest, bridgeDest, audioReject, () => {
-      fallbackCount++;
-    });
-    await Promise.resolve();
-    expect(fallbackCount).toBe(1);
-    expect(srcReject.connected.has(bridgeDest)).toBe(false);
-    expect(srcReject.connected.has(directDest)).toBe(true);
-
-    // 3. Unavailable MediaStreamAudioDestinationNode (test/offline env): routes directly to ctx.destination
-    const srcFallback = makeFakeSource();
-    const resFallback = routeMasterBusToOutputBridge(srcFallback.node, directDest, null, null);
-    expect(resFallback.usedBridge).toBe(false);
-    expect(srcFallback.connected.has(directDest)).toBe(true);
+    } as unknown as AudioNode;
+    const fakeDest = { id: 'ctx.destination' } as unknown as AudioNode;
+    connectMasterToDestination(fakeSource, fakeDest);
+    expect(connected).toEqual([fakeDest]);
   });
 
   it('wires Carrier Tone volume slider directly to the live carrier master gain node via setTargetAtTime and mutes cleanly at 0%', () => {

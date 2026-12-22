@@ -135,68 +135,66 @@ export const SILENCE_TRIM_THRESHOLD_DB = -52;
 export const SILENCE_TRIM_THRESHOLD_AMP = Math.pow(10, SILENCE_TRIM_THRESHOLD_DB / 20);
 export const SILENCE_TRIM_MAX_LEAD_SEC = 2.5;
 export const SILENCE_TRIM_MAX_TAIL_SEC = 5.0;
+export const KEEP_ALIVE_DURATION_SEC = 10.0;
+export const KEEP_ALIVE_SAMPLE_RATE = 8000;
+export const KEEP_ALIVE_FREQ_HZ = 22;
+export const KEEP_ALIVE_PEAK_LSB = 3; // ~ -80 dBFS (3 / 32767): inaudible to humans, non-zero to Android Chrome's silence watchdog
 const MAX_CACHED_R2_BUFFERS = 6;
 
-export interface OutputBridgeResult {
-  usedBridge: boolean;
-  fallbackToDestination: () => void;
+/**
+ * Generates a 10-second 16-bit mono PCM WAV containing an inaudible, non-zero -80 dBFS 22 Hz sine wave
+ * (peak ±3 LSB out of 32767, exact integer cycles for clickless looping). Played on an independent
+ * `<audio loop playsInline>` element (NEVER routed into MediaElementAudioSourceNode) so Android Chrome
+ * keeps the foreground media service alive when the screen locks without WebRTC jitter or clock drift.
+ */
+export function createKeepAliveWavBytes(
+  durationSec = KEEP_ALIVE_DURATION_SEC,
+  sampleRate = KEEP_ALIVE_SAMPLE_RATE,
+  freqHz = KEEP_ALIVE_FREQ_HZ,
+  peakLsb = KEEP_ALIVE_PEAK_LSB
+): Uint8Array<ArrayBuffer> {
+  const safeRate = Math.max(8000, Math.min(48000, Math.round(sampleRate)));
+  const safeDur = Math.max(1.0, durationSec);
+  const numSamples = Math.round(safeDur * safeRate);
+  const safePeak = Math.max(1, Math.min(10, Math.round(peakLsb)));
+  const dataBytes = numSamples * 2; // 16-bit mono PCM
+  const buf = new ArrayBuffer(44 + dataBytes);
+  const view = new DataView(buf);
+  const writeAscii = (offset: number, text: string) => {
+    for (let i = 0; i < text.length; i++) {
+      view.setUint8(offset + i, text.charCodeAt(i));
+    }
+  };
+  writeAscii(0, 'RIFF');
+  view.setUint32(4, 36 + dataBytes, true);
+  writeAscii(8, 'WAVE');
+  writeAscii(12, 'fmt ');
+  view.setUint32(16, 16, true);       // PCM chunk size
+  view.setUint16(20, 1, true);        // PCM format
+  view.setUint16(22, 1, true);        // 1 channel (mono)
+  view.setUint32(24, safeRate, true);
+  view.setUint32(28, safeRate * 2, true);
+  view.setUint16(32, 2, true);        // block align
+  view.setUint16(34, 16, true);       // bits per sample
+  writeAscii(36, 'data');
+  view.setUint32(40, dataBytes, true);
+
+  // Exact integer number of cycles across the buffer for a 100% clickless loop boundary
+  const exactCycles = Math.max(1, Math.round(freqHz * safeDur));
+  const phaseStep = (2 * Math.PI * exactCycles) / numSamples;
+  for (let i = 0; i < numSamples; i++) {
+    const sample = Math.round(Math.sin(i * phaseStep) * safePeak);
+    view.setInt16(44 + i * 2, sample, true);
+  }
+  return new Uint8Array(buf);
 }
 
 /**
- * Pure helper that routes a post-limiter master AudioNode into a live MediaStreamAudioDestinationNode
- * backed by a persistent `<audio playsInline>` element (preventing Android Chrome from throttling or
- * suspending background/screen-off audio as "idle"), disconnecting direct `ctx.destination` while the
- * bridge is active to prevent double-playback, and falling back cleanly to `ctx.destination` on error.
+ * Connects the post-limiter master AudioNode directly to `ctx.destination` (zero WebRTC jitter,
+ * zero double-playback).
  */
-export function routeMasterBusToOutputBridge(
-  sourceNode: AudioNode,
-  directDestination: AudioNode,
-  bridgeDest: AudioNode | null,
-  bridgeAudio: Pick<HTMLAudioElement, 'play' | 'pause' | 'muted' | 'volume'> | null,
-  onFallback?: () => void
-): OutputBridgeResult {
-  let activeOnBridge = false;
-
-  const fallbackToDestination = () => {
-    if (activeOnBridge && bridgeDest) {
-      try {
-        sourceNode.disconnect(bridgeDest);
-      } catch {
-        // already disconnected
-      }
-      activeOnBridge = false;
-    }
-    try {
-      sourceNode.connect(directDestination);
-    } catch {
-      // ignore
-    }
-    onFallback?.();
-  };
-
-  if (!bridgeDest || !bridgeAudio) {
-    sourceNode.connect(directDestination);
-    return { usedBridge: false, fallbackToDestination };
-  }
-
-  try {
-    sourceNode.connect(bridgeDest);
-    activeOnBridge = true;
-    bridgeAudio.muted = false;
-    bridgeAudio.volume = 1.0;
-    const playResult = bridgeAudio.play();
-    if (playResult && typeof playResult.catch === 'function') {
-      void playResult.catch(() => {
-        if (activeOnBridge) {
-          fallbackToDestination();
-        }
-      });
-    }
-    return { usedBridge: true, fallbackToDestination };
-  } catch {
-    fallbackToDestination();
-    return { usedBridge: false, fallbackToDestination };
-  }
+export function connectMasterToDestination(sourceNode: AudioNode, destination: AudioNode): void {
+  sourceNode.connect(destination);
 }
 
 /**
@@ -1890,56 +1888,63 @@ export class ResonantAudioEngine {
   private movementOffsetSec = 0;
 
   private contextInterruptListenerBound = false;
-  private mediaStreamDest: MediaStreamAudioDestinationNode | null = null;
-  private bridgeAudio: HTMLAudioElement | null = null;
-  private bridgeActive = false;
+  private keepAliveAudio: HTMLAudioElement | null = null;
+  private keepAliveUrl: string | null = null;
   private outputTailNode: AudioNode | null = null;
-  private activeBridgeFallback: (() => void) | null = null;
 
   /**
-   * Persistent MediaStreamAudioDestinationNode -> `<audio playsInline>` live output bridge.
-   * Routes real post-limiter Web Audio through a live MediaStream on the `<audio>` element so
-   * Android Chrome maintains the foreground media service when the screen locks (zero throttling,
-   * zero 5-second cutoff, zero MediaElementAudioSourceNode input clock-drift crackling).
+   * Independent 10-second non-zero inaudible (-80 dBFS 22 Hz, ±3 LSB) looped `<audio playsInline>`
+   * keep-alive element backed by an in-memory WAV Blob URL. NEVER routed into
+   * MediaElementAudioSourceNode so it prevents Android Chrome from dropping background/screen-off
+   * audio without introducing WebRTC jitter or clock-drift crackling.
    */
-  private ensureMediaStreamBridge(ctx: AudioContext): {
-    dest: MediaStreamAudioDestinationNode;
-    audio: HTMLAudioElement;
-  } | null {
-    if (
-      typeof ctx.createMediaStreamDestination !== 'function' ||
-      typeof window === 'undefined' ||
-      typeof Audio === 'undefined'
-    ) {
+  private ensureKeepAliveAudio(): HTMLAudioElement | null {
+    if (this.keepAliveAudio) return this.keepAliveAudio;
+    if (typeof window === 'undefined' || typeof Audio === 'undefined' || typeof URL === 'undefined') {
       return null;
     }
     try {
-      if (!this.mediaStreamDest) {
-        this.mediaStreamDest = ctx.createMediaStreamDestination();
-      }
-      if (!this.bridgeAudio) {
-        const audio = new Audio();
-        audio.preload = 'auto';
-        audio.muted = false;
-        audio.volume = 1.0;
-        audio.setAttribute('playsinline', '');
-        audio.setAttribute('webkit-playsinline', '');
-        audio.srcObject = this.mediaStreamDest.stream;
-        this.bridgeAudio = audio;
-      } else if (this.bridgeAudio.srcObject !== this.mediaStreamDest.stream) {
-        this.bridgeAudio.srcObject = this.mediaStreamDest.stream;
-      }
-      return { dest: this.mediaStreamDest, audio: this.bridgeAudio };
+      const wavBytes = createKeepAliveWavBytes();
+      const blob = new Blob([wavBytes], { type: 'audio/wav' });
+      const url = URL.createObjectURL(blob);
+      const audio = new Audio(url);
+      audio.loop = true;
+      audio.preload = 'auto';
+      audio.muted = false;
+      audio.volume = 1.0;
+      audio.setAttribute('playsinline', '');
+      audio.setAttribute('webkit-playsinline', '');
+      this.keepAliveUrl = url;
+      this.keepAliveAudio = audio;
+      return audio;
     } catch {
       return null;
     }
   }
 
-  private pauseOutputBridge(): void {
-    if (!this.bridgeAudio) return;
+  private startKeepAlive(): void {
+    const audio = this.ensureKeepAliveAudio();
+    if (!audio) return;
     try {
-      if (!this.bridgeAudio.paused) {
-        this.bridgeAudio.pause();
+      audio.loop = true;
+      audio.muted = false;
+      audio.volume = 1.0;
+      if (audio.paused) {
+        const p = audio.play();
+        if (p && typeof p.catch === 'function') {
+          void p.catch(() => {});
+        }
+      }
+    } catch {
+      // ignore autoplay blocks before user gesture
+    }
+  }
+
+  private pauseKeepAlive(): void {
+    if (!this.keepAliveAudio) return;
+    try {
+      if (!this.keepAliveAudio.paused) {
+        this.keepAliveAudio.pause();
       }
     } catch {
       // ignore
@@ -1947,7 +1952,7 @@ export class ResonantAudioEngine {
   }
 
   /**
-   * Keeps Web Audio + live MediaStream `<audio>` output bridge running across Android Chrome
+   * Keeps Web Audio + independent -80 dBFS keep-alive `<audio>` running across Android Chrome
    * backgrounding, screen-off, and tab visibility transitions.
    */
   public ensureBackgroundPlayback(): void {
@@ -1955,18 +1960,7 @@ export class ResonantAudioEngine {
     if (this.ctx && this.ctx.state !== 'running') {
       void this.ctx.resume().catch(() => {});
     }
-    if (this.bridgeActive && this.bridgeAudio && this.bridgeAudio.paused) {
-      try {
-        const p = this.bridgeAudio.play();
-        if (p && typeof p.catch === 'function') {
-          void p.catch(() => {
-            this.activeBridgeFallback?.();
-          });
-        }
-      } catch {
-        this.activeBridgeFallback?.();
-      }
-    }
+    this.startKeepAlive();
     if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
       try {
         navigator.mediaSession.playbackState = 'playing';
@@ -1976,11 +1970,11 @@ export class ResonantAudioEngine {
     }
   }
 
-  public getOutputBridgeState(): { created: boolean; active: boolean; paused: boolean } {
+  public getKeepAliveState(): { created: boolean; hasBlobUrl: boolean; paused: boolean } {
     return {
-      created: Boolean(this.bridgeAudio && this.mediaStreamDest),
-      active: this.bridgeActive,
-      paused: this.bridgeAudio ? this.bridgeAudio.paused : true,
+      created: Boolean(this.keepAliveAudio),
+      hasBlobUrl: Boolean(this.keepAliveUrl),
+      paused: this.keepAliveAudio ? this.keepAliveAudio.paused : true,
     };
   }
 
@@ -2953,8 +2947,6 @@ export class ResonantAudioEngine {
     this.entrainmentGain = null;
     this.ambientGain = null;
     this.outputTailNode = null;
-    this.bridgeActive = false;
-    this.activeBridgeFallback = null;
     this.groundingActive = false;
     this.lastBreathPhaseIdx = -1;
   }
@@ -3195,33 +3187,16 @@ export class ResonantAudioEngine {
     this.activeConfig = { ...config, entrainmentCurve: { ...config.entrainmentCurve } };
     this.onEndedCallback = onEnded ?? null;
 
+    // Start the independent non-zero -80 dBFS 22 Hz keep-alive <audio> synchronously inside
+    // the user gesture so Android Chrome keeps AudioContext alive when the screen locks.
+    this.startKeepAlive();
+
     const ctx = this.ensureContext();
-
-    // Prepare & unlock the live MediaStreamAudioDestinationNode `<audio playsInline>` output bridge
-    // synchronously inside the user gesture before awaiting ctx.resume().
-    const bridge = this.ensureMediaStreamBridge(ctx);
-    let gesturePlayPromise: Promise<boolean> | null = null;
-    if (bridge) {
-      try {
-        bridge.audio.muted = false;
-        bridge.audio.volume = 1.0;
-        const maybePromise = bridge.audio.play();
-        if (maybePromise && typeof maybePromise.then === 'function') {
-          gesturePlayPromise = maybePromise.then(
-            () => true,
-            () => false
-          );
-        }
-      } catch {
-        gesturePlayPromise = Promise.resolve(false);
-      }
-    }
-
     if (ctx.state !== 'running') {
       await ctx.resume();
     }
     if (seq !== this.startSeq) {
-      if (!this.isPlaying) this.pauseOutputBridge();
+      if (!this.isPlaying) this.pauseKeepAlive();
       return;
     }
     const resolvedCursor = resolveSuiteResumeCursor(
@@ -3277,54 +3252,8 @@ export class ResonantAudioEngine {
     masterGain.connect(dcBlocker);
     dcBlocker.connect(limiter);
     limiter.connect(analyser);
+    connectMasterToDestination(analyser, ctx.destination);
     this.outputTailNode = analyser;
-
-    // Route post-limiter master bus through live MediaStreamAudioDestinationNode -> `<audio playsInline>`
-    // (disconnecting direct ctx.destination so there is zero double-playback) with clean fallback.
-    const bridgeAudioProxy = bridge
-      ? {
-          get muted() {
-            return bridge.audio.muted;
-          },
-          set muted(v: boolean) {
-            bridge.audio.muted = v;
-          },
-          get volume() {
-            return bridge.audio.volume;
-          },
-          set volume(v: number) {
-            bridge.audio.volume = v;
-          },
-          play: () =>
-            gesturePlayPromise
-              ? gesturePlayPromise.then((ok) => {
-                  if (!ok) throw new Error('Bridge play rejected');
-                  if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
-                    try {
-                      navigator.mediaSession.playbackState = 'playing';
-                    } catch {
-                      // ignore
-                    }
-                  }
-                })
-              : bridge.audio.play(),
-          pause: () => bridge.audio.pause(),
-        }
-      : null;
-
-    const routed = routeMasterBusToOutputBridge(
-      analyser,
-      ctx.destination,
-      bridge?.dest ?? null,
-      bridgeAudioProxy,
-      () => {
-        if (seq === this.startSeq) {
-          this.bridgeActive = false;
-        }
-      }
-    );
-    this.bridgeActive = routed.usedBridge;
-    this.activeBridgeFallback = routed.fallbackToDestination;
     this.masterGain = masterGain;
 
     // Shared Studio Master Ambience FX Bus (6s Cathedral Reverb + Shimmer Ping-Pong Delay + Mastering Warmth)
@@ -3681,7 +3610,7 @@ export class ResonantAudioEngine {
   }
 
   public stop(resetOffset = true): void {
-    this.pauseOutputBridge();
+    this.pauseKeepAlive();
     if (this.ctx && this.masterGain && this.isPlaying) {
       const now = this.ctx.currentTime;
       try {

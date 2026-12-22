@@ -958,7 +958,13 @@ export function App() {
 
         {/* Quiet, tasteful bottom footer with opt-in AVS Hardware Studio unlock/hide */}
         <footer className="mt-10 flex flex-wrap items-center justify-between gap-3 border-t border-slate-800/60 pt-5 text-[11px] text-slate-500">
-          <span>Satori Resonance · Resonant Frequency Audio &amp; Holographic Visual Studio</span>
+          <span className="inline-flex flex-wrap items-center gap-1.5">
+            <span>Satori Resonance</span>
+            <span className="rounded bg-slate-800/80 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
+              v2.3.2
+            </span>
+            <span>· Resonant Frequency Audio &amp; Holographic Visual Studio</span>
+          </span>
           {avsStudioUnlocked ? (
             <button
               type="button"
